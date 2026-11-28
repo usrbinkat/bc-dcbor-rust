@@ -549,6 +549,7 @@ impl<P: Place> Scan<P> {
     }
 
     /// The values one admission admits.
+    #[cfg(test)]
     pub(crate) const fn values(self) -> u64 {
         self.values
     }
@@ -2361,20 +2362,6 @@ impl Growth {
             most = most.larger(one);
         }
         Ok(most)
-    }
-
-    /// This growth as the bound of the vector it grows: its relocated bytes
-    /// reported as work of no values, its requests, its peak, and what it
-    /// holds once grown as its retained output. Its releases are composed
-    /// onto it by its holder ([`Self::released`]).
-    pub(crate) const fn bound(self) -> ResourceBound {
-        ResourceBound {
-            values: 0,
-            bytes: self.copied,
-            allocated: self.allocated,
-            peak: self.peak,
-            retained: self.held,
-        }
     }
 }
 
@@ -4487,10 +4474,10 @@ pub(crate) mod places {
         let strict = Options::normalizing(8);
         let quick = Options::quick_only(8);
         monotone("decode_bound", sizes(), |n| {
-            decode::decode_bound::<()>(n, 8).unwrap()
+            decode::decode_bound::<Limits, ()>(n, 8).unwrap()
         });
         monotone("decode_bound_with quick", sizes(), |n| {
-            decode::decode_bound_with::<()>(n, quick).unwrap()
+            decode::decode_bound_with::<Limits, ()>(n, quick).unwrap()
         });
         for options in [strict, quick] {
             monotone("retained_decode_bound", sizes(), |n| {
@@ -4512,16 +4499,13 @@ pub(crate) mod places {
             typed_decode_bound::<ByteString, Vec<u64>, Limits, ()>(n).unwrap()
         });
         monotone("decode_bound_with unrestricted", sizes(), |n| {
-            decode::decode_bound_with::<()>(n, Options::UNRESTRICTED).unwrap()
+            decode::decode_bound_with::<Limits, ()>(n, Options::UNRESTRICTED).unwrap()
         });
         monotone("construction_bound", sizes(), |n| {
             construction_bound::<ByteString, Vec<String>, Limits, ()>(n).unwrap()
         });
         monotone("copy_bound", sizes(), |n| {
             copy_bound::<Limits, ()>(n).unwrap()
-        });
-        monotone("validation_bound", sizes(), |n| {
-            text::validation_bound::<()>(n).unwrap()
         });
         monotone("header_bound", sizes(), decode::header::header_bound);
         monotone("emit_bound", sizes(), |n| {

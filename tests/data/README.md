@@ -1349,12 +1349,12 @@ over its stated domain:
 - `preparation-bound-plan-unretained.patch` charges the published plan nothing retained
   (`encoding.rs`, `encode_bound`); every successful encoding keeps its plan arena's permit, so the
   retained check must fail.
-- `decode-bound-arena-halved.patch` grows the document arena for half the input (`decode.rs`); a
-  one-byte scalar's document holds a four-entry arena the bound no longer retains.
-- `text-bound-buffers-unpriced.patch` charges the normalization buffers nothing (`text.rs`,
-  `validation_bound`); a text the quick check cannot prove normal (`e` and U+0301, three bytes) is
-  normalized into buffers the policy grants (`text.rs`, `normalize`), so the request check must
-  fail.
+- `decode-bound-arena-halved.patch` prices each document arena entry at half its layout
+  (`decode/cursor.rs`); the shared parser retains more arena storage than its bound allows.
+- `text-bound-buffers-unpriced.patch` omits normalization allocation requests from the shared parser
+  bound (`decode/cursor.rs`, `RetainedPlace::Normalization`). A text the quick check cannot prove
+  normal (`e` and U+0301, three bytes) requests the shared text continuation's buffers, so the
+  request check must fail.
 - `string-retained-unpriced.patch` counts the string decode's published string as retaining nothing
   (`string_cursor.rs`, its bound); the string harness's "the string decode's string retains no more
   than its bound" must fail.
@@ -1384,8 +1384,8 @@ that schedules a refusal at any one attempt and any one request (`proof_budget.r
 - `reserve-refusal-swallowed.patch` returns `Ok` from `Owned::reserve` when its allocation request
   is refused (`bounded.rs`), forfeiting the growth's credit and growing nothing; the decode's arena
   push then completes, and the decode harness's "a refused decode returns its refusal" must fail.
-- `validation-pass-refusal-swallowed.patch` ignores a refused comparison pass in strict validation
-  (`text.rs`, `is_normalized`); a text the quick check leaves unproven is validated anyway, and the
+- `validation-pass-refusal-swallowed.patch` ignores a refused comparison pass in the shared parser
+  (`decode/cursor.rs`, `TEXT_CHECK`). Comparison proceeds after foreground refusal, and the
   validation harness's refusal check must fail.
 - `segment-refusal-swallowed.patch` emits a segment whose admission was refused (`writer.rs`,
   `PlanView::segment`); publication returns its encoding, and the preparation harness's refusal

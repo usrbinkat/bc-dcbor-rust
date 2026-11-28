@@ -52,7 +52,7 @@ fn check(bytes: &[u8]) {
                 Ok::<_, Finding>(retained)
             },
         )?;
-        // The retained parser's own bound, not the synchronous decoder's.
+        // Synchronous and stepped decoding share this parser bound.
         let bound = retained_decode_bound::<Reservation, Family, LimitRefusal>(
             bytes.len() as u64,
             Options::normalizing(64),
@@ -180,7 +180,7 @@ fn deterministic_generated_nested_inputs_keep_semantics_and_resource_bounds()
 fn overflowing_decode_bounds_are_typed_errors_not_saturated_allowances() {
     for length in [u64::MAX, u64::MAX - 1, u64::MAX / 2] {
         assert!(matches!(
-            decode_bound::<LimitRefusal>(length, 64),
+            decode_bound::<dcbor::bounded::Limits, LimitRefusal>(length, 64),
             Err(BoundedError::Overflow)
         ));
         assert!(matches!(

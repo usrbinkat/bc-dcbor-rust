@@ -6141,7 +6141,7 @@ pub(crate) mod tests {
         );
         assert_eq!(decode[0].call, "check::<0>(0, Normalize)");
         assert_eq!(decode[29].call, "check::<4>(2, QuickOnly)");
-        assert_eq!(decode[29].unwind, 6);
+        assert_eq!(decode[29].unwind, 378);
     }
 
     /// A declaration whose axes do not cover their domain exactly, or whose

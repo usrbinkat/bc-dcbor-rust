@@ -1,12 +1,12 @@
---- src/bounded/decode.rs
-+++ src/bounded/decode.rs
-@@ -649,7 +649,8 @@
- impl Terms {
-     fn of<R>(input: u64, options: Options) -> Result<Self, BoundedError<R>> {
-         let depth = widen(options.max_depth)?.min(input);
--        let arena = owned_growth(input, widen(core::mem::size_of::<Entry>())?)?;
-+        // Planted: the arena is priced for half the input's nodes.
-+        let arena = owned_growth(input / 2, widen(core::mem::size_of::<Entry>())?)?;
-         let stack = owned_growth(depth, widen(core::mem::size_of::<Frame>())?)?;
-         let (arena_released, stack_released) = (arena.released()?, stack.released()?);
-         // A growth reports its relocated bytes as one admission of no
+--- src/bounded/decode/cursor.rs
++++ src/bounded/decode/cursor.rs
+@@ -190,7 +190,8 @@
+         use core::mem::size_of;
+         let n = input;
+         let depth = widen(options.max_depth)?.min(n);
+-        let entry = widen(size_of::<Entry>())?;
++        // Planted: each arena node is priced at half its actual layout.
++        let entry = widen(size_of::<Entry>())? / 2;
+         let frame = widen(size_of::<Frame>())?;
+         // A storage of at most `elements` of `size` bytes, each pushed once
+         // in a unit of `push`, each relocation one unit of its bytes, each

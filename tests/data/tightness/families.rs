@@ -8,7 +8,6 @@ families! {
     // Recorded in every variant.
     every: [
         "buckets",
-        "decode",
         "emission",
         "header",
         "lifecycle_borrow",
@@ -23,7 +22,6 @@ families! {
         "text_encode",
         "text_joint",
         "text_write",
-        "validation",
     ],
     // Code compiled only over the forked collections: recorded in the
     // custom-std variants alone.

@@ -1,5 +1,55 @@
 # Consumer integration
 
+## Governed serialization
+
+Use `Governor` for ordinary synchronous serialization. Select aggregate and per-call ceilings; the
+library owns codec accounting, allocation permits and cleanup. Returned encodings and decoded values
+retain their storage, including when moved to another thread. Dropping them releases that storage.
+
+```rust
+use dcbor::bounded::{Ceilings, WriteWork};
+use dcbor::bounded::governance::Governor;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let policy = Ceilings {
+    work: WriteWork::new(1_000_000, 1_000_000),
+    requested: 1_000_000,
+    live: 1_000_000,
+};
+let governor = Governor::new(policy);
+let mut serialization = governor.serialization(policy);
+let encoded = serialization.encode("hello")?;
+let decoded = serialization.decode::<String>(encoded.as_ref())?;
+assert_eq!(decoded.value(), "hello");
+drop((decoded, encoded));
+assert_eq!(governor.live_bytes(), 0);
+# Ok(())
+# }
+```
+
+The scope shares one lifetime authorization across all its calls. Releasing a result returns live
+capacity but never refunds foreground work or cumulative allocation requests. `Governor::encode` and
+`Governor::decode` are single-call conveniences with a fresh per-call authorization under the same
+aggregate group ceilings.
+
+These calls use the existing bounded engines without scheduler turns. Concurrent calls wait at a
+contended admission inside the library: the codec retains its progress, and no admitted work is
+replayed. Waiting yields the thread under `std`, or spins under `no_std`, and checks cancellation
+and deadline on every retry. There is no fairness or wall-clock completion guarantee. Resource
+exhaustion and malformed input return typed errors and release partial state; storage exhaustion
+does not wait for an application to drop retained results.
+
+`Serialization::cancellation()` supplies a cross-thread cancellation handle.
+`Serialization::deadline(instant)` tightens a scope's deadline without extending it. Cleanup remains
+authorized after either stop. `Serialization::usage()` observes work, cleanup, cumulative requested
+bytes, live storage and peak storage; its fields are independently sampled.
+
+`governance::Encoded` and `governance::Decoded<T>` name the owned results without requiring
+consumers to select permit or allocator types. Existing input allocations and application work
+performed on returned values remain outside codec accounting.
+
+## Advanced codec integration
+
 `examples/bounded_record.rs` contains runnable before/after publication adapters.
 `tests/bounded_examples.rs` executes their literal wire, resource-refusal, transport-failure and
 reservation-cleanup assertions in the workspace suite. The module documentation also runs
@@ -51,7 +101,8 @@ nothing at either. A refusal names what it exhausted, and `LimitRefusal::recover
 caller does next: `NextTurn` for a spent turn or a `Contended` group admission (another operation of
 the group was admitting at that instant; nothing was admitted), `CapacityRelease` for live storage
 held elsewhere, `Stop` for an exhausted lifetime allowance or an impossible unit or request. Group
-admission never blocks.
+admission through an explicitly stepped `OperationBudget` never blocks. The synchronous
+`Serialization` driver handles contention internally at the same admission boundary.
 
 Cleanup is never refused for either level's lifetime ceilings: it returns what an operation holds.
 Each cleanup unit is still at most one quantum and spends the operation's turn. It is accounted
@@ -152,11 +203,13 @@ entry to its `clippy.toml`.
   destruction of that existing symbolic input are caller operations.
 - The bounded decoder produces a flat borrowed document and validates canonical dCBOR structure.
   Semantic interpretation of arbitrary tags is application work.
-- `decode::decode_bound` and `decode_bound_with` bound what decoding any input of a given length
-  reports and holds, so a caller can admit the whole decoding as one unit. A schema whose texts are
-  always ASCII decodes under `Options::quick_only`, which refuses text the NFC quick check does not
-  prove (`DecodeError::UnprovenText`) instead of normalizing it; its bound is at most four values
-  per input byte.
+- `decode::decode_bound::<A, R>` and `decode_bound_with::<A, R>` expose the shared parser's work and
+  storage bounds for advanced integration. `A` selects the actual permit and credit-origin layout;
+  synchronous, stepped and owned parsing use the same parser and cost model. Ordinary governed
+  serialization calculates and enforces these internally. A schema whose texts are always ASCII
+  decodes under `Options::quick_only`, which refuses text the NFC quick check does not prove
+  (`DecodeError::UnprovenText`) instead of normalizing it. The bound includes parser initialization,
+  growth, publication and cleanup, including conservative spare capacity.
 
 Numeric corrections can change historical hashes/signatures. Applications must test their actual
 persisted fixtures; these examples do not establish compatibility with an external consumer's

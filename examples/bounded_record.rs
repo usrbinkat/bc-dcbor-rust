@@ -1,6 +1,8 @@
 //! Before/after adapter for a hypothetical record publisher. The writer belongs
 //! to the application; the encoded bytes retain their permit during write_all.
-use dcbor::{CBORBoundedEncodable, CBOREncodable, bounded::*};
+use dcbor::bounded::governance::{Governor, Serialization};
+use dcbor::bounded::{BoundedError, Ceilings, LimitRefusal, WriteWork};
+use dcbor::{CBORBoundedEncodable, CBOREncodable};
 use std::io::Write;
 
 #[derive(CBOREncodable, CBORBoundedEncodable)]
@@ -32,9 +34,11 @@ enum PublishError {
 fn after(
     record: &Record,
     writer: &mut impl Write,
-    limits: &mut Limits,
+    serialization: &mut Serialization,
 ) -> Result<(), PublishError> {
-    let bytes = encode(record, limits).map_err(PublishError::Encoding)?;
+    let bytes = serialization
+        .encode(record)
+        .map_err(PublishError::Encoding)?;
     // An encoding failure cannot expose partial CBOR to the writer. Transport
     // writes can still fail partially; framing/transactionality is its contract.
     writer
@@ -51,14 +55,24 @@ pub fn main() {
     let mut old_wire = Vec::new();
     before(&record, &mut old_wire).unwrap();
     let mut new_wire = Vec::new();
-    let mut limits = Limits::new(10_000, 100_000, 64_000);
-    after(&record, &mut new_wire, &mut limits).unwrap();
+    let policy = Ceilings {
+        work: WriteWork::new(10_000, 100_000),
+        requested: 640_000,
+        live: 64_000,
+    };
+    let governor = Governor::new(policy);
+    let mut serialization = governor.serialization(policy);
+    after(&record, &mut new_wire, &mut serialization).unwrap();
     assert_eq!(old_wire, new_wire);
     assert_eq!(new_wire, [0xa2, 0, 0x18, 24, 1, 0x62, 0xc3, 0xa9]);
-    assert_eq!(limits.live_bytes(), 0);
+    assert_eq!(serialization.usage().live, 0);
 
     let mut untouched = Vec::new();
-    let mut exhausted = Limits::new(0, 0, 0);
+    let mut exhausted = governor.serialization(Ceilings {
+        work: WriteWork::new(0, 0),
+        requested: 0,
+        live: 0,
+    });
     assert!(matches!(
         after(&record, &mut untouched, &mut exhausted),
         Err(PublishError::Encoding(BoundedError::Refused(
@@ -76,11 +90,12 @@ pub fn main() {
             Ok(())
         }
     }
-    match after(&record, &mut Disconnected, &mut limits) {
+    match after(&record, &mut Disconnected, &mut serialization) {
         Err(PublishError::Transport(error)) => {
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe)
         }
         other => panic!("unexpected publication result: {other:?}"),
     }
-    assert_eq!(limits.live_bytes(), 0);
+    assert_eq!(serialization.usage().live, 0);
+    assert_eq!(governor.live_bytes(), 0);
 }

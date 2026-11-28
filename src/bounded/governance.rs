@@ -21,6 +21,9 @@
 //! deterministic. Cleanup ([`Releasing::reclaim`]) never takes the flag: it
 //! is never refused for either level's lifetime ceilings, and the group
 //! counts it apart, never refusing, each quantity one wait-free addition.
+//! Synchronous [`Serialization`] waits at this admission boundary instead of
+//! exposing contention to its caller. It never restarts the codec or replenishes
+//! lifetime authorization while waiting.
 //! A terminal policy ([`super::TerminalAllocator`]) admits every
 //! unit as cleanup of its permit's operation and group, counted the same
 //! way, so a scope drained after its scheduler has gone is still counted.
@@ -48,6 +51,9 @@ use super::{
     Releasing, WriteWork,
 };
 use crate::sync::{AtomicBool, AtomicU64, Ordering};
+
+mod codec;
+pub use codec::{Decodable, Decoded, Encoded, Serialization, Usage};
 
 /// The state every operation of a group shares: its ceilings, its committed
 /// foreground totals, its cleanup totals, and its live storage.
@@ -212,6 +218,59 @@ pub struct Governor {
 }
 
 impl Governor {
+    /// A serialization scope sharing one lifetime authorization across its calls.
+    ///
+    /// Results retain their storage independently of the scope. Creating another
+    /// scope never replenishes the group's aggregate authorization.
+    pub fn serialization(&self, ceilings: Ceilings) -> Serialization {
+        Serialization::new(self.operation(ceilings))
+    }
+
+    /// Encode a value under operation ceilings and this group's aggregate policy.
+    ///
+    /// The codec owns preparation, admission and cleanup. The returned bytes
+    /// retain their storage independently of this handle. This synchronous
+    /// call has no scheduler turns; lifetime ceilings and group cancellation
+    /// still apply. A refusal returns no partial output.
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec's error, including policy refusal or allocation failure.
+    /// Contended admission waits inside the library, preserving codec progress
+    /// and checking cancellation and deadline before each retry.
+    pub fn encode<T: super::Schema + ?Sized>(
+        &self,
+        value: &T,
+        ceilings: Ceilings,
+    ) -> Result<Encoded, super::BoundedError<LimitRefusal>> {
+        self.serialization(ceilings).encode(value)
+    }
+
+    /// Decode a typed value under operation ceilings and the group's policy.
+    ///
+    /// The type supplies its wire profile. The codec owns the input copy,
+    /// parsing, construction and cleanup; the returned value retains its
+    /// input and allocation ownership after this call. Destruction releases
+    /// its scope even after group cancellation or exhaustion.
+    ///
+    /// This synchronous call has no scheduler turns. Every foreground
+    /// admission remains subject to lifetime ceilings and group cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns malformed-input, construction or resource errors. Contention
+    /// waits at admission; a policy refusal releases partial state.
+    pub fn decode<T>(
+        &self,
+        input: &[u8],
+        ceilings: Ceilings,
+    ) -> Result<Decoded<T>, super::decode::DecodeError<LimitRefusal>>
+    where
+        T: Decodable,
+    {
+        self.serialization(ceilings).decode(input)
+    }
+
     /// A group under `ceilings`, nothing admitted. The one allocation of
     /// the group's shared state belongs to its setup.
     pub fn new(ceilings: Ceilings) -> Self {
@@ -260,6 +319,7 @@ impl Governor {
             #[cfg(feature = "std")]
             deadline: None,
             terminal: false,
+            contention: Contention::Suspend,
         }
     }
 
@@ -329,6 +389,15 @@ pub struct OperationBudget {
     /// admitted and counted as cleanup of the permit's operation and group
     /// ([`Operation::count_terminal`]), every request refused.
     terminal: bool,
+    contention: Contention,
+}
+
+/// Synchronous consumers wait at the refused admission; explicitly stepped
+/// extensions return control to their scheduler without losing progress.
+#[derive(Clone, Copy)]
+enum Contention {
+    Suspend,
+    Wait,
 }
 
 /// Storage admission of a governed operation, released from its operation's
@@ -362,6 +431,27 @@ impl Drop for GovernedPermit {
 }
 
 impl OperationBudget {
+    /// Repeat only an uncommitted admission, never the surrounding codec call.
+    /// No permit, pending reservation or group flag is held while waiting.
+    fn admission<T>(
+        &self,
+        mut attempt: impl FnMut() -> Result<T, LimitRefusal>,
+    ) -> Result<T, LimitRefusal> {
+        loop {
+            match attempt() {
+                Err(LimitRefusal::Contended) if matches!(self.contention, Contention::Wait) => {
+                    self.standing()?;
+                    #[cfg(feature = "std")]
+                    std::thread::yield_now();
+                    #[cfg(not(feature = "std"))]
+                    core::hint::spin_loop();
+                    self.standing()?;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// A new scheduler turn granting one whole quantum.
     pub fn turn(&mut self) {
         self.turn_with(TURN);
@@ -483,9 +573,9 @@ impl OperationBudget {
     fn admit(
         &mut self,
         planned: Planned,
-        group: impl FnOnce(&Group) -> Result<(), LimitRefusal>,
+        mut group: impl FnMut(&Group) -> Result<(), LimitRefusal>,
     ) -> Result<(), LimitRefusal> {
-        group(&self.operation.group)?;
+        self.admission(|| group(&self.operation.group))?;
         self.authority.commit(planned);
         Ok(())
     }
@@ -591,7 +681,7 @@ impl Allocator for OperationBudget {
         let requested = self.authority.request(bytes)?;
         let operation = &self.operation;
         let group = &operation.group;
-        let _admitting = group.admitting()?;
+        let _admitting = self.admission(|| group.admitting())?;
         let group_requested = group
             .ceilings
             .requested_after(group.requested.load(Ordering::Acquire), bytes)?;
@@ -628,6 +718,7 @@ unsafe impl super::TerminalAllocator for OperationBudget {
             #[cfg(feature = "std")]
             deadline: None,
             terminal: true,
+            contention: Contention::Suspend,
         }
     }
 }
@@ -741,6 +832,41 @@ mod tests {
         drop(held);
         operation.traverse(1, 0).unwrap();
         assert_eq!(governor.used(), ONE);
+    }
+
+    /// Synchronous contention repeats the uncommitted attempt alone. Cancellation
+    /// terminates the wait without consuming work or entering another attempt.
+    #[test]
+    fn synchronous_admission_wait_preserves_authority_and_observes_cancellation() {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut operation = governor.operation(Ceilings::UNLIMITED);
+        operation.contention = Contention::Wait;
+        let before = operation.remaining();
+        let mut attempts = 0;
+        let result = operation.admission(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(LimitRefusal::Contended)
+            } else {
+                Ok(17)
+            }
+        });
+        assert_eq!(result, Ok(17));
+        assert_eq!(attempts, 2);
+        assert_eq!(operation.remaining(), before);
+        assert_eq!(governor.used(), WriteWork::default());
+
+        let cancellation = operation.cancellation();
+        let mut attempts = 0;
+        let result: Result<(), _> = operation.admission(|| {
+            attempts += 1;
+            cancellation.cancel();
+            Err(LimitRefusal::Contended)
+        });
+        assert_eq!(result, Err(LimitRefusal::Cancelled));
+        assert_eq!(attempts, 1);
+        assert_eq!(operation.remaining(), before);
+        assert_eq!(governor.used(), WriteWork::default());
     }
 
     /// Live storage is held at both levels: each operation's ceiling and the

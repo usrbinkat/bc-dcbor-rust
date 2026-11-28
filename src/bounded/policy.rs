@@ -1429,9 +1429,9 @@ impl Limits {
         limits
     }
 
-    /// Panic when a call follows a refusal that was not cleared with
-    /// [`Self::clear_refusal`]: the operation under test must stop at a
-    /// refusal and resume only in a later turn.
+    /// Panic when a foreground call follows a refusal that was not cleared
+    /// with [`Self::clear_refusal`]. Cleanup may follow a refusal; foreground
+    /// execution resumes only in a later turn.
     pub fn strict(mut self) -> Self {
         self.strict = true;
         self
@@ -1856,7 +1856,7 @@ impl Limits {
     /// capacity taken and be refused; that happens only once the session is
     /// exhausted, when the run is no evidence.
     fn admit(&mut self, call: Call) -> Result<Option<(u64, Identity)>, LimitRefusal> {
-        if self.strict {
+        if self.strict && call.is_foreground() {
             assert!(
                 self.refused.is_none(),
                 "execution continued after refusal {:?}",

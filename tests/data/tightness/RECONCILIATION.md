@@ -29,9 +29,9 @@ The affected mechanisms are:
   (`src/bounded/decode/construction.rs`, of `Vec<String>`) composed its public bound under a caller
   depth of 4; it now composes it under `Vec<String>`'s profile, depth 1 under strict text
   validation. The parse's key-comparison and stack terms take `min(depth, len)`
-  (`src/bounded/decode.rs`, `Terms::of`), so the public bound falls in the dimensions those terms
-  charge (values, bytes, allocated) and in no other; the measured run is unchanged, its documents
-  one level deep. Every ratio of the chain is the same witness against a tighter bound.
+  (`src/bounded/decode/cursor.rs`, `RetainedTerms::of`), so the public bound falls in the dimensions
+  those terms charge (values, bytes, allocated) and in no other; the measured run is unchanged, its
+  documents one level deep. Every ratio of the chain is the same witness against a tighter bound.
 
 Record values come from executing the attribution witnesses. Preserve each row's outcome and
 evidence class; a passing recording run alone does not establish agreement with the compiled-in

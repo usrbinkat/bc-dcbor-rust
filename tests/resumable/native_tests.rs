@@ -62,8 +62,8 @@ fn every_actual_admission_refusal_is_observed_and_stops_execution() {
             m.calls()
         },
     );
-    // Synchronous decode stops at the first refusal; identical allowance
-    // makes the exact attempted prefix its contract, with no resumption.
+    // Foreground execution stops at the first refusal. The shared parser
+    // then admits cleanup only, preserving the original refusal.
     support::synchronous_matrix("literal array decode", baseline.len(), |index| {
         let reason = refusal_of(baseline[index]);
         synchronous_case(
@@ -76,7 +76,12 @@ fn every_actual_admission_refusal_is_observed_and_stops_execution() {
                     matches!(result, Err(DecodeError::Resource(BoundedError::Refused(r))) if r == reason)
                 );
                 assert_eq!(m.first_refusal(), Some((index, reason)));
-                assert_eq!(m.calls(), &baseline[..=index]);
+                let calls = m.calls();
+                assert_eq!(&calls[..=index], &baseline[..=index]);
+                assert!(
+                    calls[index + 1..].iter().all(|call| !call.is_foreground()),
+                    "foreground execution continued after refusal"
+                );
                 m.reached()
             },
         )
@@ -402,7 +407,9 @@ fn real_capacity_exhaustion_is_distinct_from_work_and_invalid_input() {
             }),
             Err(error) => panic!("zero work allowance returned {error:?}"),
         }
-        run.with_policy(decoding, |m| assert_eq!(m.used().values, 0));
+        run.with_policy(decoding, |m| {
+            assert_eq!(m.used(), m.cleanup_used(), "only cleanup was admitted");
+        });
         run.with_policy(policy, |pool| assert_eq!(pool.live_bytes(), 0));
         Ok(())
     });

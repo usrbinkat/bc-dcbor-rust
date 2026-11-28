@@ -535,13 +535,25 @@ fn decoder_refuses_every_admission_and_real_allocation_without_leaking() {
     drop(decode(&input, 8, &mut baseline).unwrap());
     assert_eq!(baseline.live_bytes(), 0);
     synchronous_matrix("decoding nested texts", baseline.attempts(), |at| {
-        let mut policy = policy(Some(at));
+        let session = Session::new(Capacity::DEFAULT);
+        let mut policy = Limits::recorded_unlimited(&session)
+            .refusing(Some(at))
+            .observe(heap::admitted);
         let (result, heap) = Observation::run(None, || decode(&input, 8, &mut policy));
         assert!(matches!(
             result,
             Err(DecodeError::Resource(BoundedError::Refused(LimitRefusal::Scheduled(n)))) if n == at
         ));
-        assert_eq!(policy.attempts(), at + 1);
+        let history = policy
+            .history()
+            .expect("the complete refusal and cleanup history");
+        assert_eq!(history.len(), policy.attempts());
+        assert!(
+            history[at + 1..]
+                .iter()
+                .all(|(call, _)| matches!(call, Call::Reclaim { .. })),
+            "only cleanup may be admitted after foreground refusal"
+        );
         assert_eq!(policy.live_bytes(), 0);
         assert_eq!(heap.unadmitted, 0);
         policy.reached()

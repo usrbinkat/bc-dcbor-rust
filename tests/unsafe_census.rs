@@ -3021,17 +3021,7 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::decode",
         "decode_with",
-        "the numeric profile, checked lengths refused as Overflow, the phase chosen by children remaining, and remaining input taken before its clamp records it",
-    ),
-    (
-        "crate::bounded::decode",
-        "Terms::of",
-        "bound arithmetic of the synchronous decode",
-    ),
-    (
-        "crate::bounded::decode",
-        "Terms::peak_of",
-        "bound arithmetic of the synchronous decode",
+        "a count of shared parser driver steps within its bound, no pointer",
     ),
     (
         "crate::bounded::decode",
@@ -4069,9 +4059,9 @@ fn protocol_state(root: &Path, protocol: &[(&str, &str)]) -> Vec<String> {
 
 /// FF-13's premises that workers are interchangeable and no per-worker
 /// identity enters the protocol, structurally: the protocol's state is its
-/// atomics family's primitives alone ([`protocol_state`]), and no shipped
-/// code names a thread, so nothing the protocol does can depend on which
-/// thread does it. The dynamic half runs every assignment of a scope's
+/// atomics family's primitives alone ([`protocol_state`]). The sole thread
+/// API is governance's scheduler yield, which reads no worker identity.
+/// The dynamic half runs every assignment of a scope's
 /// operations to threads (`reclamation/owned.rs`,
 /// `which_thread_performs_an_operation_changes_nothing`).
 #[test]
@@ -4082,8 +4072,11 @@ fn the_protocol_holds_no_worker_identity() {
     assert!(census.tree.faults.is_empty(), "{:#?}", census.tree.faults);
     assert_eq!(
         thread_names(&census),
-        Vec::<(String, String)>::new(),
-        "shipped code names a thread"
+        vec![(
+            "crate::bounded::governance".to_string(),
+            "std::thread::yield_now".to_string(),
+        )],
+        "shipped code names a thread API beyond the identity-free scheduler yield"
     );
 }
 

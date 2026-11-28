@@ -62,8 +62,8 @@ pub type Decoder<'a, P, O> = ParserContinuation<&'a [u8], P, O>;
 /// parse built on the same continuation) of any input of at most `input`
 /// bytes under `options`, malformed input included, from its first step to
 /// publication or to any failure and the cleanup after it. It is this
-/// parser's own: it normalizes undecided text with a [`TextContinuation`],
-/// not the synchronous normalizer [`decode_bound`] is derived from.
+/// parser's own: it normalizes undecided text with a [`TextContinuation`].
+/// Synchronous decoding delegates to this parser and this bound.
 ///
 /// An input of `n` bytes has at most `n` nodes, each with a head byte, at
 /// most `n` texts and `n` text bytes, and at most `min(max_depth, n)` open

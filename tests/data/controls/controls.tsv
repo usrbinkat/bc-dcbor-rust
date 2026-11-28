@@ -571,7 +571,7 @@ text-bound-buffers-unpriced	tests/data/controls/text-bound-buffers-unpriced.patc
 # that schedules a refusal at any attempt and request (proof_budget.rs,
 # `Counting::scheduled`): an allocation refusal in `Owned::reserve`
 # (bounded.rs), a work refusal in strict validation's comparison pass
-# (text.rs, `is_normalized`) and one in emission (writer.rs,
+# (decode/cursor.rs, `TEXT_CHECK`) and one in emission (writer.rs,
 # `PlanView::segment`). The policy records the refusal and the operation
 # returns as if admitted.
 reserve-refusal-swallowed	tests/data/controls/reserve-refusal-swallowed.patch	kani	kani	dcbor	-	-	lib	bounded::decode::decode_proofs::the_decode_bound_covers_inputs_of_1_bytes_at_depth_0_normalized	-	failed	a refused decode returns its refusal

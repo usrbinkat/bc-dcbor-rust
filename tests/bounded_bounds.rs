@@ -12,7 +12,7 @@ use dcbor::{
 /// Decode `input` under `max_depth`, and check every reported quantity
 /// against the bound at its length, whatever the outcome.
 fn covered(input: &[u8], max_depth: usize) -> bool {
-    let bound = decode_bound::<()>(input.len() as u64, max_depth).unwrap();
+    let bound = decode_bound::<Limits, ()>(input.len() as u64, max_depth).unwrap();
     let mut limits = Limits::unlimited();
     let result = decode(input, max_depth, &mut limits);
     let decoded = result.is_ok();
@@ -184,12 +184,114 @@ fn the_bound_covers_records_and_arbitrary_bytes() {
 #[test]
 fn an_unrepresentable_bound_is_refused() {
     assert_eq!(
-        decode_bound::<()>(u64::MAX, 64),
+        decode_bound::<Limits, ()>(u64::MAX, 64),
         Err(BoundedError::Overflow)
     );
-    assert_eq!(
-        decode_bound::<()>(0, 0).map(|bound| bound.retained),
-        Ok(0),
-        "an empty input reserves no arena"
-    );
+    assert!(!covered(&[], 0));
+}
+
+#[test]
+fn synchronous_and_stepped_parsing_admit_identical_work() {
+    use dcbor::bounded::Step;
+
+    let inputs = [
+        CBOR::from(vec![0u64; 65]).to_cbor_data(),
+        nested_keys(3).to_cbor_data(),
+        CBOR::from("q\u{316}\u{301}".repeat(16)).to_cbor_data(),
+        vec![0x82, 0x01],
+        vec![0xa2, 0x01, 0x00, 0x00, 0x00],
+        vec![0x63, b'e', 0xcc, 0x81],
+    ];
+    for input in inputs {
+        let options = Options::normalizing(64);
+        let mut synchronous = Limits::unlimited();
+        let result = decode_with(&input, options, &mut synchronous);
+        let expected = result.as_ref().map(|d| d.root().encoded().to_vec());
+        let accepted = expected.is_ok();
+        drop(result);
+
+        let mut stepped = Limits::unlimited();
+        let mut parser = cursor::Decoder::new(input.as_slice(), options);
+        let mut remaining = decode_bound_with::<Limits, ()>(input.len() as u64, options)
+            .unwrap()
+            .steps::<()>()
+            .unwrap();
+        loop {
+            assert!(remaining > 0, "parser exceeded its step bound");
+            remaining -= 1;
+            match parser.step(&mut stepped) {
+                Ok(Step::Progress) => {}
+                Ok(Step::Complete(document)) => {
+                    assert!(accepted);
+                    assert_eq!(document.root().encoded(), input);
+                    drop(document);
+                    break;
+                }
+                Err(_) => {
+                    assert!(!accepted);
+                    loop {
+                        assert!(remaining > 0, "cleanup exceeded its step bound");
+                        remaining -= 1;
+                        if parser.reclaim_step(&mut stepped).unwrap() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                Ok(Step::Finished) => panic!("parser finished without publication"),
+            }
+        }
+        drop(parser);
+        assert_eq!(synchronous.used(), stepped.used());
+        assert_eq!(synchronous.cleanup_used(), stepped.cleanup_used());
+        assert_eq!(synchronous.requested_bytes(), stepped.requested_bytes());
+        assert_eq!(synchronous.peak_bytes(), stepped.peak_bytes());
+        assert_eq!(synchronous.live_bytes(), 0);
+        assert_eq!(stepped.live_bytes(), 0);
+    }
+}
+
+#[test]
+fn abandoning_each_normalization_step_releases_all_storage() {
+    use dcbor::bounded::Step;
+
+    let input = CBOR::from("q\u{316}\u{301}".repeat(8)).to_cbor_data();
+    let options = Options::normalizing(8);
+    let bound = decode_bound_with::<Limits, ()>(input.len() as u64, options)
+        .unwrap()
+        .steps::<()>()
+        .unwrap();
+    let mut reached_normalizer_storage = false;
+    for stop in 0..bound {
+        let mut limits = Limits::unlimited();
+        let mut parser = cursor::Decoder::new(input.as_slice(), options);
+        let mut published = false;
+        for _ in 0..stop {
+            match parser.step(&mut limits).unwrap() {
+                Step::Progress => {}
+                Step::Complete(document) => {
+                    drop(document);
+                    published = true;
+                    break;
+                }
+                Step::Finished => panic!("parser finished without publication"),
+            }
+        }
+        reached_normalizer_storage |=
+            parser.position().phase == cursor::Phase::Normalize && limits.live_bytes() > 0;
+        drop(parser);
+        assert_eq!(limits.live_bytes(), 0, "abandoned after {stop} steps");
+        assert_eq!(
+            limits
+                .credits()
+                .conserved_with(dcbor::bounded::WriteWork::default()),
+            Some(true),
+            "abandonment lost held credit after {stop} steps"
+        );
+        if published {
+            assert!(reached_normalizer_storage);
+            return;
+        }
+    }
+    panic!("parser did not publish within its bound");
 }

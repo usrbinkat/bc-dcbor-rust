@@ -29,6 +29,8 @@ pub(crate) struct Counting {
     pub(crate) refuse_request: Option<u64>,
     /// Whether any admission or request was refused.
     pub(crate) refused: bool,
+    /// Whether foreground traversal or allocation refused, excluding cleanup.
+    pub(crate) foreground_refused: bool,
     /// Every allocation request attempted, refused ones included, and their
     /// bytes.
     pub(crate) requests: u64,
@@ -62,6 +64,7 @@ impl Counting {
             refuse_attempt,
             refuse_request,
             refused: false,
+            foreground_refused: false,
             requests: 0,
             requested: 0,
             granted: 0,
@@ -107,7 +110,9 @@ impl Budget for Counting {
     type Refusal = ();
 
     fn traverse(&mut self, values: u64, bytes: u64) -> Result<(), ()> {
-        self.count(values, bytes)
+        let result = self.count(values, bytes);
+        self.foreground_refused |= result.is_err();
+        result
     }
 
     fn boundary(&mut self, _: boundary::Boundary) {}
@@ -170,6 +175,7 @@ impl Allocator for Counting {
         self.requested += bytes;
         if self.refuse_request == Some(request) {
             self.refused = true;
+            self.foreground_refused = true;
             return Err(());
         }
         self.granted += bytes;

@@ -1,12 +1,12 @@
---- src/bounded/text.rs
-+++ src/bounded/text.rs
-@@ -360,7 +360,8 @@
-         return Ok(true);
-     }
-     let normal = normalize(text, allocator)?;
--    PASS.admit(allocator, bytes)?;
-+    // Planted: a refused comparison pass is swallowed.
-+    let _ = PASS.admit(allocator, bytes);
-     Ok(normal.as_slice() == text.as_bytes())
- }
-
+--- src/bounded/decode/cursor.rs
++++ src/bounded/decode/cursor.rs
+@@ -883,7 +883,8 @@
+                 let count = Bound::new(Predicate::Quantum, super::construction::stable::QUANTUM)
+                     .clamp(allocator, remaining);
+-                TEXT_CHECK.admit(allocator, count as u64)?;
++                // Planted: a refused comparison pass is swallowed.
++                let _ = TEXT_CHECK.admit(allocator, count as u64);
+                 let end = self.text_compared + count;
+                 if canonical[self.text_compared..end] != original[self.text_compared..end] {
+                     return Err(Error::NonCanonicalString.into());
+                 }

@@ -1,15 +1,10 @@
---- src/bounded/text.rs
-+++ src/bounded/text.rs
-@@ -574,7 +574,11 @@
-             ordering: work(&[COUNTING.over(releases, parts)?, HANDED.times(parts)?])?,
-             // A value per emitted character, and the normal form's bytes.
-             emitting: WriteWork::new(mul(parts, EMITTED.values())?, emitted_bytes),
--            buffers: accounted.checked_add(held).ok_or_else(overflow)?,
-+            // Planted: the normalization's buffers are not priced.
-+            buffers: {
-+                let _ = (accounted, held);
-+                ResourceBound::default()
-+            },
-         })
-     }
- }
+--- src/bounded/decode/cursor.rs
++++ src/bounded/decode/cursor.rs
+@@ -324,1 +324,6 @@
+-            set(RetainedPlace::Normalization, normalizations);
++            // Planted: normalization requests are omitted from the shared bound.
++            set(RetainedPlace::Normalization, ResourceBound {
++                allocated: 0,
++                ..normalizations
++            });
++

@@ -82,7 +82,7 @@ pub const FAMILIES: &[Family] = &[
         name: "the_decode_bound_covers_inputs_of_{len}_bytes_at_depth_{depth}_{policy}",
         call: "check::<{len}>({depth}, {policy})",
         stubs: FLOAT_STUBS,
-        lengths: &[(0, 2), (1, 3), (2, 4), (3, 5), (4, 6)],
+        lengths: &[(0, 378), (1, 378), (2, 378), (3, 378), (4, 378)],
         depths: &[0, 1, 2],
         policies: POLICIES,
         longest: "INPUT",

@@ -2,12 +2,12 @@
 +++ src/bounded/governance.rs
 @@ -546,8 +546,9 @@
          planned: Planned,
-         group: impl FnOnce(&Group) -> Result<(), LimitRefusal>,
+         mut group: impl FnMut(&Group) -> Result<(), LimitRefusal>,
      ) -> Result<(), LimitRefusal> {
--        group(&self.operation.group)?;
+-        self.admission(|| group(&self.operation.group))?;
 +        // Planted: the operation committed before the group decides.
          self.authority.commit(planned);
-+        group(&self.operation.group)?;
++        self.admission(|| group(&self.operation.group))?;
          Ok(())
      }
  }

@@ -12,10 +12,10 @@
 //! out of order, malformed and truncated inputs), every nesting limit up to
 //! [`DEPTH`], under both text policies, and one refusal at any one attempt
 //! and one at any one request (each index any `u64` or none, an index past
-//! the run's last refusing nothing). The decode is synchronous and ends at
-//! its first refusal, which every admission and growth returns through `?`
-//! (decode.rs `decode_with`, :387-493), so at most one of the two refuses in
-//! a run and no loop gains an iteration for a refusal. Granted bytes are
+//! the run's last refusing nothing). Foreground parsing ends at its first
+//! error. Cleanup then runs through the same continuation and may itself
+//! refuse; destruction releases any remaining storage without replacing the
+//! original error. Granted bytes are
 //! checked against the bound's `allocated` (`ResourceBound::allocated`,
 //! `bounded.rs`:2151-2152); every attempted request's bytes, the refused one
 //! included, against `allocated` and one request more, at most the bound's
@@ -26,17 +26,13 @@
 //! normalization over every text of that size.
 //!
 //! Exhaustion over larger inputs is beyond a bounded model checker. The
-//! general argument for every length is the bound's own decomposition
-//! (`Terms`): each node's head, payload, completion and key comparison is
-//! one admission bounded by a constant or by its own bytes (the charge
-//! rules `HEAD`, `PAYLOAD`, `COMPLETION`, `KEY`); the node count is at most
-//! the input's bytes; the arenas grow by the growth recurrence, whose
-//! closed form `owned_growth` has its own harness (`growth_proofs.rs`); and
-//! text validation is `text::validation_bound`'s. Each premise is a
-//! harness of its own: the arena growth (`growth_proofs.rs`), the head
-//! (`header/proofs.rs` for the retained cursor's; this harness for the flat
-//! decoder's), and text validation (`text/proofs.rs`, every UTF-8 text of at
-//! most six bytes). Each written and unverified until the gate runs it.
+//! general argument for every length is the shared parser's decomposition
+//! (`cursor::RetainedTerms`): heads, interpretation, UTF-8, normalization,
+//! arena and stack growth, completion, attachment, key comparisons,
+//! publication and cleanup. Synchronous decoding drives that parser rather
+//! than defining another charge model. The premises include storage growth,
+//! `header/proofs.rs` and the retained text engine's bounds. Each harness is
+//! written and unverified until the gate runs it.
 //!
 //! # Instances
 //!
@@ -52,25 +48,12 @@
 //!
 //! # Unwind
 //!
-//! The loops an instance of `LEN` bytes reaches, each with its most
-//! iterations:
-//!
-//! - `decode_with`'s node loop: one head of at least a byte per iteration,
-//!   at most `LEN`, and its exit; its completion loop at most the frames
-//!   open, at most [`DEPTH`], and the root's;
-//! - UTF-8 validation, the quick check and normalization: at most one
-//!   iteration per payload byte, fewer than `LEN`;
-//! - `Owned::reserve`'s growth loop: one growth, four elements holding every
-//!   node of at most [`INPUT`] bytes;
-//! - `Normalizer::release`'s passes over its waiting parts: at most the
-//!   parts of one text of fewer than `LEN` bytes.
-//!
-//! The claim is that each is within `LEN + 2` iterations, the instance's
-//! `kani::unwind`; the unwinding assertions, which stay on, are what check it,
-//! and an instance whose loop needs more fails. The release's prefix sum over
-//! every combining class takes 256 iterations whatever the text; its bound is
-//! the code's, declared once in the policy's function scope
-//! (`tests/data/proofs/loop-bounds.json`).
+//! Each instance uses the retained string-parser harness's verification limit
+//! of 378. This is a verification limit, not a derived execution cost.
+//! Enabled unwinding assertions must establish that every reachable loop,
+//! including the synchronous driver and its cleanup, fits it. The public
+//! driver separately enforces the shared bound's step count; exhausting that
+//! count is a plan mismatch, which this harness rejects explicitly.
 //!
 //! # The `half` conversion
 //!
@@ -116,7 +99,8 @@ fn check<const LEN: usize>(max_depth: usize, text: TextPolicy) {
     let bytes: [u8; LEN] = kani::any();
     let options = Options { max_depth, text };
     let input = &bytes[..];
-    let bound = decode_bound_with::<()>(LEN as u64, options).expect("the domain's bound fits");
+    let bound =
+        decode_bound_with::<Counting, ()>(LEN as u64, options).expect("the domain's bound fits");
     let mut policy = Counting::scheduled(any_index(), any_index());
     let decoded = decode_with(input, options, &mut policy);
     let retained = policy.live();
@@ -124,12 +108,20 @@ fn check<const LEN: usize>(max_depth: usize, text: TextPolicy) {
         decoded,
         Err(DecodeError::Resource(BoundedError::Refused(())))
     );
+    let exhausted_steps = matches!(
+        decoded,
+        Err(DecodeError::Resource(BoundedError::PlanMismatch))
+    );
     drop(decoded);
     assert!(
         policy.live() == 0,
         "nothing is held once the document drops"
     );
-    if policy.refused {
+    assert!(
+        !exhausted_steps,
+        "the decode reaches its outcome within its bound"
+    );
+    if policy.foreground_refused {
         assert!(returned_refusal, "a refused decode returns its refusal");
         assert!(retained == 0, "a refused decode retains nothing");
     }
