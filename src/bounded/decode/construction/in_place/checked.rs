@@ -354,24 +354,6 @@ unsafe impl<A: Allocator> InPlace<A> for AsciiText {
     }
 }
 
-// SAFETY: resources: an empty text owns no allocation, so dropping it frees
-// nothing; it is stabilized, holding no code point. bounded: `String::new`
-// allocates nothing and writes a fixed-size header.
-unsafe impl Placeholder for StabilizedText {
-    fn placeholder() -> Self {
-        Self::empty()
-    }
-}
-
-// SAFETY: resources: an empty text owns no allocation, so dropping it frees
-// nothing; it is ASCII, holding no code point. bounded: `String::new`
-// allocates nothing and writes a fixed-size header.
-unsafe impl Placeholder for AsciiText {
-    fn placeholder() -> Self {
-        Self::empty()
-    }
-}
-
 // SAFETY: references: a checked text's encoding is its text's
 // (`Schema::instruction` delegates to the `str`), immutable storage held by
 // its root, as a `String`'s is. cursors: none, no instruction is `Entries`.
@@ -461,12 +443,5 @@ mod tests {
         let decoded = decode_typed::<AsciiText, _>(&ascii, &mut Limits::unlimited())
             .expect("an ASCII text decodes");
         assert_eq!(decoded.value().as_str(), "kappa");
-    }
-
-    /// The placeholders are valid values: an empty text of each type.
-    #[test]
-    fn each_placeholder_is_the_empty_text() {
-        assert_eq!(StabilizedText::placeholder().as_str(), "");
-        assert_eq!(AsciiText::placeholder().as_str(), "");
     }
 }

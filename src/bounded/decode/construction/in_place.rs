@@ -34,7 +34,7 @@ pub use stable_option::{
     StableOptionObservation,
 };
 mod scalars;
-pub use optional::{OptionalClass, OptionalObservation, Phase as OptionalPhase, Placeholder};
+pub use optional::{OptionalClass, OptionalObservation, Phase as OptionalPhase};
 mod fixed_bytes;
 pub use fixed_bytes::{FixedClass, FixedObservation, FixedState};
 mod minimal_bigint;
@@ -303,13 +303,22 @@ pub(crate) const ROUNDING: ResourceBound = ResourceBound {
 };
 
 /// An allocation of `bytes` held for the value's life.
-pub const fn held(bytes: usize) -> ResourceBound {
+pub(crate) const fn held(bytes: usize) -> ResourceBound {
     ResourceBound {
         values: 0,
         bytes: 0,
         allocated: bytes as u64,
         peak: bytes as u64,
         retained: bytes as u64,
+    }
+}
+
+/// An allocation of `bytes` held during construction and released before
+/// the value is complete: requested and part of the peak, never retained.
+pub(crate) const fn staged(bytes: usize) -> ResourceBound {
+    ResourceBound {
+        retained: 0,
+        ..held(bytes)
     }
 }
 
@@ -418,7 +427,11 @@ pub(crate) fn rejected<R, A: Allocator>(a: &mut A) -> ConstructResult<R, A> {
 /// - *state*: every successful write or acquired resource is represented in
 ///   the state before returning, on error too, from [`Reclaim::INITIAL`],
 ///   uninitialized storage; cleanup is valid after every call.
-/// - *done*: `Done` means the destination is fully initialized.
+/// - *done*: `Done` means the destination is fully initialized and movable.
+///   The value and its retained custody must remain valid when the value is
+///   moved to a new address. Construction-only projections into the old
+///   destination are retired before returning Done; observation and cleanup
+///   reconstruct inline projections from the current owner's place.
 /// - *escape*: no pointer escapes construction.
 /// - *provenance*: the destination is reached only through its slot's place,
 ///   which keeps its provenance for its whole life: a place a step derives
@@ -507,6 +520,9 @@ pub enum Stage {
     Building { node: usize, entry: Entry },
     /// Construction complete from that node, entered that way.
     Built { node: usize, entry: Entry },
+    /// The completed value moved to its publication destination. Its custody
+    /// now describes that destination; the construction source is vacant.
+    Published,
     /// Cleanup begun: no build is accepted again.
     Cleaning,
     /// Cleanup complete: terminal. Every reclaim reports `Done` admitting
@@ -543,6 +559,10 @@ pub struct Session<S> {
     inner: S,
 }
 
+impl<S> crate::sync::Representation for Session<S> {
+    type In<F: crate::sync::Atomics> = Self;
+}
+
 impl<S> Session<S> {
     /// A session of nothing bound over the binding's initial state.
     pub const fn new(inner: S) -> Self {
@@ -555,6 +575,112 @@ impl<S> Session<S> {
     /// Where the session stands.
     pub fn stage(&self) -> Stage {
         self.stage
+    }
+}
+
+/// Exclusive access to a session's verified, unpublished completion.
+///
+/// This capability borrows the existing owner rather than creating another
+/// allocation or cleanup path. Dropping it leaves that owner's completed value
+/// and custody intact for retry or mandatory cleanup. It exposes neither the
+/// value nor a reborrow that could duplicate publication authority.
+pub(crate) struct Completed<'c, T: InPlace<A>, A: Allocator> {
+    slot: Slot<'c, T, Session<T::State>>,
+}
+
+impl<'c, T, S> Slot<'c, T, Session<S>> {
+    /// Consume exclusive access to a verified completion. All other session
+    /// stages, including a previously transferred source, are refused.
+    pub(crate) fn completed<A: Allocator>(mut self) -> BoundedResult<Completed<'c, T, A>, A>
+    where
+        T: InPlace<A, State = S>,
+    {
+        if !matches!(self.custody().stage, Stage::Built { .. }) {
+            return Err(BoundedError::PlanMismatch);
+        }
+        Ok(Completed { slot: self })
+    }
+}
+
+/// The closed set of forms a completed value is published in, each a typed
+/// move the engine itself performs: crate-private, so no caller supplies
+/// code that runs between a transfer's read and its write. A form fixes the
+/// destination's type, and with it the one admitted write ([`sized`]).
+pub(crate) trait Publication<T>: publication::Sealed {
+    /// The destination's whole value, holding the published `T`.
+    type Published;
+
+    /// The destination value holding `value`: a move into a native layout
+    /// the compiler builds, which allocates nothing, calls nothing and
+    /// cannot unwind.
+    fn publish(value: T) -> Self::Published;
+}
+
+mod publication {
+    /// Implemented only by this module's forms.
+    pub trait Sealed {}
+    #[cfg(test)]
+    impl Sealed for super::Moved {}
+    impl Sealed for super::Present {}
+}
+
+/// The value itself, at a new address: a relocation.
+#[cfg(test)]
+pub(crate) enum Moved {}
+
+#[cfg(test)]
+impl<T> Publication<T> for Moved {
+    type Published = T;
+
+    fn publish(value: T) -> T {
+        value
+    }
+}
+
+/// The value as a native option's payload: `Some(value)`.
+pub(crate) enum Present {}
+
+impl<T> Publication<T> for Present {
+    type Published = Option<T>;
+
+    fn publish(value: T) -> Option<T> {
+        Some(value)
+    }
+}
+
+impl<'c, T: InPlace<A>, A: Allocator> Completed<'c, T, A> {
+    /// The one ownership transfer of a completed value, in form `F`
+    /// (native presence, or identity relocation in qualification): admit the typed write of the
+    /// destination's whole value (`sized`, so a destination wider than one
+    /// quantum fails to compile), then move the value into it and record
+    /// the session `Published`. The session is returned: it is now the
+    /// custody of the value inside the destination. A refused admission
+    /// changes nothing, so the completion stays with its owner for a retry
+    /// or for cleanup.
+    ///
+    /// # Safety
+    /// `destination` is exclusive, uninitialized storage disjoint from the
+    /// source, valid for as long as the returned session is used with it.
+    /// On success no slot of the source is used again: its storage is
+    /// vacant, and only places projected from `destination` pair with the
+    /// returned session.
+    pub(crate) unsafe fn transfer<F: Publication<T>>(
+        self,
+        destination: super::reclamation::Place<F::Published>,
+        a: &mut A,
+    ) -> BoundedResult<&'c mut Session<T::State>, A> {
+        sized::<F::Published>().admit(a)?;
+        let (source, session) = self.slot.into_parts();
+        let source = source.as_ptr(session);
+        // SAFETY: the engine verified completion before minting this
+        // capability, and `InPlace`'s *done* retires every inline
+        // construction projection, so the value moves whole. Between the
+        // read and recording the new owner run only the sealed form's typed
+        // move and the write: no callback, allocation, destructor or
+        // fallible operation.
+        unsafe { destination.write(session, F::publish(source.read())) };
+        session.stage = Stage::Published;
+        Ok(session)
     }
 }
 
@@ -594,7 +720,7 @@ pub enum StageClass {
 pub const fn stage_class(stage: Stage) -> StageClass {
     match stage {
         Stage::Unbound => StageClass::Unbound,
-        Stage::Building { .. } | Stage::Built { .. } => StageClass::Bound,
+        Stage::Building { .. } | Stage::Built { .. } | Stage::Published => StageClass::Bound,
         Stage::Cleaning => StageClass::Cleaning,
         Stage::Released => StageClass::Released,
     }
@@ -634,13 +760,7 @@ const TRANSITION: Unit<Caller> = Unit::new(Caller, 1, 0);
 
 /// What a session adds to its binding's cost: the bind unit and the
 /// begin-cleanup unit.
-pub const SESSION_COST: ResourceBound = ResourceBound {
-    values: 2,
-    bytes: 0,
-    allocated: 0,
-    peak: 0,
-    retained: 0,
-};
+pub const SESSION_COST: ResourceBound = crate::const_cost!(TRANSITION.bound().checked_mul(2));
 
 /// What a root binding costs, `cost` its own `COST`: that and its root
 /// session's two transitions ([`SESSION_COST`]), counted once per root, by
@@ -769,7 +889,7 @@ pub fn reclaim<T: InPlace<A>, A: Allocator>(
             slot.custody().stage = Stage::Released;
             Ok(Reclaimed::Done)
         }
-        Stage::Building { .. } | Stage::Built { .. } => {
+        Stage::Building { .. } | Stage::Built { .. } | Stage::Published => {
             TRANSITION.admit(cleanup)?;
             slot.custody().stage = Stage::Cleaning;
             Ok(Reclaimed::Progress)
@@ -800,7 +920,7 @@ pub fn remaining<T: InPlace<A>, A: Allocator>(
 ) -> Option<u64> {
     match slot.custody().stage {
         Stage::Unbound | Stage::Released => Some(1),
-        Stage::Building { .. } | Stage::Built { .. } => {
+        Stage::Building { .. } | Stage::Built { .. } | Stage::Published => {
             T::remaining(inner(slot.reborrow()))?.checked_add(1)
         }
         Stage::Cleaning => T::remaining(inner(slot.reborrow())),
@@ -1279,6 +1399,97 @@ mod tests {
             );
             assert_eq!(root.session.observe(), before, "{what}: the session moved");
             assert_eq!(a.attempts(), attempts, "{what}: admitted work");
+        }
+
+        #[test]
+        fn completion_requires_verified_construction_and_survives_refusal() {
+            let mut parser = Limits::unlimited();
+            let document = decode(&[7], 1, &mut parser).unwrap();
+            let mut a = Limits::unlimited();
+            let mut root = Root::<u64>::new();
+            for expected in [
+                Stage::Unbound,
+                Stage::Building {
+                    node: 0,
+                    entry: Entry::Standalone,
+                },
+            ] {
+                assert_eq!(root.session.stage(), expected);
+                let before = root.session.observe();
+                let attempts = a.attempts();
+                assert!(matches!(
+                    root.slot().completed::<Limits>(),
+                    Err(BoundedError::PlanMismatch)
+                ));
+                assert_eq!(root.session.observe(), before);
+                assert_eq!(a.attempts(), attempts);
+                step_at(&document, &mut root, 0, &mut a).unwrap();
+            }
+            assert!(matches!(root.session.stage(), Stage::Built { .. }));
+            let mut destination = MaybeUninit::<Option<u64>>::uninit();
+            // SAFETY: exclusive destination storage is disjoint from the root
+            // and remains stable through publication and inspection.
+            let place = unsafe { Place::root(NonNull::from(&mut destination)) };
+            let before = root.session.observe();
+            a.refuse_next();
+            // SAFETY: the destination is uninitialized; refusal must preserve
+            // the source and its session so publication can be retried.
+            assert!(
+                unsafe {
+                    root.slot()
+                        .completed::<Limits>()
+                        .unwrap()
+                        .transfer::<Present>(place, &mut a)
+                }
+                .is_err()
+            );
+            assert_eq!(root.session.observe(), before);
+            let (source, session) = root.slot().into_parts();
+            // SAFETY: refused publication leaves the verified value initialized.
+            assert_eq!(unsafe { *source.get(session) }, 7);
+            a.clear_refusal();
+            // SAFETY: the same destination is still uninitialized. Its scalar
+            // child has no owned resources; the test retains its session.
+            unsafe {
+                root.slot()
+                    .completed::<Limits>()
+                    .unwrap()
+                    .transfer::<Present>(place, &mut a)
+            }
+            .unwrap();
+            assert_eq!(root.session.stage(), Stage::Published);
+            // SAFETY: successful publication initialized the native option.
+            assert_eq!(unsafe { destination.assume_init_ref() }, &Some(7));
+            // Attempting to mint another completion must not read the vacant
+            // source, invoke admission, or change transferred custody.
+            let before = root.session.observe();
+            let attempts = a.attempts();
+            assert!(matches!(
+                root.slot().completed::<Limits>(),
+                Err(BoundedError::PlanMismatch)
+            ));
+            assert_eq!(root.session.observe(), before);
+            assert_eq!(a.attempts(), attempts);
+            // SAFETY: the child is initialized at the published location.
+            // Reclamation uses that location with the transferred session.
+            let child = unsafe { place.reach(&mut root.session, Option::as_mut) }.unwrap();
+            let count =
+                remaining::<u64, Limits>(unsafe { Slot::new(child.observe(), &mut root.session) })
+                    .unwrap();
+            for _ in 0..count {
+                // SAFETY: only the destination is paired with this custody.
+                if reclaim::<u64, Limits>(
+                    unsafe { Slot::new(child, &mut root.session) },
+                    &mut Cleanup::new(&mut a),
+                )
+                .unwrap()
+                    == Reclaimed::Done
+                {
+                    break;
+                }
+            }
+            assert_eq!(root.session.stage(), Stage::Released);
+            assert_eq!(a.live_bytes(), 0);
         }
 
         /// Same document, other node: a session bound to node 1, a text

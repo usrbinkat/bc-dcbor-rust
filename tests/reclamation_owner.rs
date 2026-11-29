@@ -389,6 +389,12 @@ fn refused_allocations_conserve_construction_work() {
     refused_allocations_conserve_work::<Option<String>>(&[0x61, b'x'], &|v| {
         assert_eq!(v.as_deref(), Some("x"))
     });
+    refused_allocations_conserve_work::<Option<Option<String>>>(&[0x61, b'x'], &|v| {
+        assert_eq!(v.as_ref().and_then(Option::as_deref), Some("x"))
+    });
+    refused_allocations_conserve_work::<Option<[Vec<u64>; 2]>>(&[0x82, 0x81, 7, 0x81, 8], &|v| {
+        assert_eq!(v.as_ref(), Some(&[vec![7], vec![8]]))
+    });
     refused_allocations_conserve_work::<StableOption<u64, Limits>>(&[0x07], &|v| {
         assert_eq!(v.as_ref(), Some(&7))
     });
@@ -511,6 +517,14 @@ fn every_reducing_binding_is_certified_and_its_transitions_legal() {
             &name,
             &certified::<Option<u64>>(&name, wire),
             &optional(written()),
+        );
+    }
+    for wire in [&[0xf6][..], texts[2].as_slice(), &[0x41, 0x00]] {
+        let name = format!("Option<Option<String>> from {wire:02x?}");
+        legal(
+            &name,
+            &certified::<Option<Option<String>>>(&name, wire),
+            &optional(optional(buffer())),
         );
     }
     for wire in [&[0xf6][..], texts[2].as_slice(), &[0x07]] {
@@ -1201,11 +1215,12 @@ fn an_optional_reduction_merging_idle_and_live_payloads_is_rejected() {
         "planted optional reduction",
         &planted_text(),
         |observation| {
-            let option = match <State as Reduction>::class(&observation.inner) {
+            let (class, scratch) = <State as Reduction>::class(&observation.inner);
+            let option = match class {
                 OptionalClass::Live(_) => OptionalClass::Idle,
                 class => class,
             };
-            (stage_class(observation.stage), option)
+            (stage_class(observation.stage), option, scratch)
         },
     );
 }

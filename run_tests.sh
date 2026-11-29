@@ -4,6 +4,49 @@ set -e
 # Run from the workspace root wherever the script is invoked from.
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+# Focused ownership qualification precedes the feature matrix. Build every
+# selected target before executing any test; use the same feature selection
+# for both steps so execution observes the compiled source.
+# Usage: ./run_tests.sh [--ownership|--format]
+case "${1:-}" in
+    --format)
+        if (($# != 1)); then
+            echo "usage: ./run_tests.sh [--ownership|--format]" >&2
+            exit 2
+        fi
+        cargo fmt --all
+        exit
+        ;;
+    --ownership)
+        if (($# != 1)); then
+            echo "usage: ./run_tests.sh [--ownership|--format]" >&2
+            exit 2
+        fi
+        ownership_targets=(
+            --lib
+            --test governed_codec
+            --test optional_admission
+            --test reclamation_owner
+            --test unsafe_census
+        )
+        cargo test --no-run --features derive "${ownership_targets[@]}"
+        cargo test --features derive --lib bounded::decode::construction::in_place
+        cargo test --features derive --lib checked_text::tests
+        cargo test --features derive \
+            --test governed_codec --test optional_admission \
+            --test reclamation_owner --test unsafe_census
+        cargo test -p dcbor-cddl-check --test correspondence
+        cargo test --doc --features derive bounded::governance::codec
+        exit
+        ;;
+    "")
+        ;;
+    *)
+        echo "usage: ./run_tests.sh [--ownership|--format]" >&2
+        exit 2
+        ;;
+esac
+
 TERM_PURPLE='\033[0;35m'
 TERM_BOLD='\033[1m'
 TERM_RESET='\033[0m'

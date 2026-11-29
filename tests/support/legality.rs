@@ -138,8 +138,8 @@ pub struct Legality<O> {
 /// binding's last unit releasing the session. Remaining: one unbound or
 /// released; the begin unit and the binding's own while bound; the binding's
 /// own while cleaning. The session holds nothing, so the claims are the
-/// binding's. Children are parts, related by their parents' relations, so
-/// this wraps the root alone.
+/// binding's. Native optional children also retain sessions so completed
+/// custody can be transferred independently of the parent's construction.
 pub fn root<O: Copy + PartialEq + 'static>(
     binding: &Legality<O>,
 ) -> Legality<SessionObservation<O>> {
@@ -174,7 +174,7 @@ pub fn root<O: Copy + PartialEq + 'static>(
         }),
         clean: Rc::new(move |before, after| match (before.stage, after.stage) {
             (Stage::Unbound, Stage::Released)
-            | (Stage::Building { .. } | Stage::Built { .. }, Stage::Cleaning) => {
+            | (Stage::Building { .. } | Stage::Built { .. } | Stage::Published, Stage::Cleaning) => {
                 before.inner == after.inner
             }
             (Stage::Cleaning, Stage::Cleaning) => {
@@ -187,7 +187,9 @@ pub fn root<O: Copy + PartialEq + 'static>(
         }),
         remaining: Rc::new(move |state| match state.stage {
             Stage::Unbound | Stage::Released => Some(1),
-            Stage::Building { .. } | Stage::Built { .. } => remaining(&state.inner)?.checked_add(1),
+            Stage::Building { .. } | Stage::Built { .. } | Stage::Published => {
+                remaining(&state.inner)?.checked_add(1)
+            }
             Stage::Cleaning => remaining(&state.inner),
         }),
         permits: Rc::new(move |state| permits(&state.inner)),
@@ -405,23 +407,17 @@ pub fn written() -> Legality<Written> {
     }
 }
 
-/// A native `Option` over `child`. Built: a present field marked before
-/// anything else; the metadata installed in one step, its acquisition bound,
-/// granted and ended within it (a refusal after the bind leaves the progress
-/// unchanged, nothing installed), with the payload's state initial; null
-/// written as absent, or `Some` written with its placeholder; the payload's
-/// own build steps, the last completing the option. Cleaned: no metadata
-/// completes at once, the marker reset (the credit settled at the
-/// operation's cleanup entry); empty or absent reaches
-/// `Release`; the payload's own cleanup units, the last reaching `Release`;
-/// the metadata's release completes, the marker reset with it. Every
-/// completing unit leaves the initial state, so a later build starts from
-/// it.
+/// A native option retains a child session in separately acquired scratch.
+/// Verified completion precedes publication; publication preserves child
+/// resources, and the next unit releases scratch. Cleanup follows the child
+/// session before releasing scratch and metadata, in that order.
 pub fn optional<S: Copy + PartialEq + 'static>(
     child: Legality<S>,
 ) -> Legality<OptionalObservation<S>> {
     use OptionalObservation::{Held, Unallocated};
-    use OptionalPhase::{Absent, Child, Complete, Empty, Reclaim, Release};
+    use OptionalPhase::{
+        Absent, Child, Complete, Empty, Initializing, Published, Ready, Reclaim, Release,
+    };
     let Legality {
         initial: first,
         build: grow,
@@ -429,7 +425,7 @@ pub fn optional<S: Copy + PartialEq + 'static>(
         remaining: rest,
         permits: claims,
         physical: allocations,
-    } = child;
+    } = root(&child);
     let units = Rc::clone(&rest);
     let unallocated = Unallocated { present: false };
     Legality {
@@ -440,7 +436,8 @@ pub fn optional<S: Copy + PartialEq + 'static>(
                 Unallocated { present, .. },
                 Held {
                     present: marked,
-                    phase: Empty,
+                    phase: Initializing,
+                    scratch: false,
                     child,
                 },
             ) => marked == present && initial(&first, &child),
@@ -448,18 +445,36 @@ pub fn optional<S: Copy + PartialEq + 'static>(
                 Held {
                     present,
                     phase,
+                    scratch,
                     child,
                 },
                 Held {
                     present: marked,
                     phase: next,
+                    scratch: kept,
                     child: grown,
                 },
             ) => {
                 marked == present
                     && match (phase, next) {
-                        (Empty, Absent | Child) => grown == child,
-                        (Child, Child | Complete) => grow(&child, &grown),
+                        (Initializing, Empty) | (Empty, Absent) => {
+                            !scratch && !kept && grown == child
+                        }
+                        (Empty, Child) => !scratch && kept && grown == child,
+                        (Child, Child | Ready) => {
+                            scratch
+                                && kept
+                                && grow(&child, &grown)
+                                && matches!(grown.stage, Stage::Built { .. }) == (next == Ready)
+                        }
+                        (Ready, Published) => {
+                            scratch
+                                && kept
+                                && matches!(child.stage, Stage::Built { .. })
+                                && grown.stage == Stage::Published
+                                && grown.inner == child.inner
+                        }
+                        (Published, Complete) => scratch && !kept && grown == child,
                         _ => false,
                     }
             }
@@ -471,49 +486,81 @@ pub fn optional<S: Copy + PartialEq + 'static>(
                 Held {
                     present,
                     phase,
+                    scratch,
                     child,
                 },
                 Held {
                     present: marked,
                     phase: next,
+                    scratch: kept,
                     child: reclaimed,
                 },
             ) => {
                 marked == present
                     && match (phase, next) {
-                        (Empty | Absent, Release) => reclaimed == child,
+                        (Empty | Absent, Release) => reclaimed == child && scratch == kept,
                         // The payload's unit that is not its last moves the
                         // option to, or keeps it in, `Reclaim`; its last
                         // moves the option to `Release`.
-                        (Child | Complete | Reclaim, Reclaim) => {
-                            not_last(&units, &child, true) && shrink(&child, &reclaimed)
+                        (Child | Ready | Published | Complete | Reclaim, Reclaim) => {
+                            scratch == kept
+                                && not_last(&units, &child, true)
+                                && shrink(&child, &reclaimed)
                         }
-                        (Child | Complete | Reclaim, Release) => {
-                            not_last(&units, &child, false) && shrink(&child, &reclaimed)
+                        (Child | Ready | Published | Complete | Reclaim, Release) => {
+                            scratch == kept
+                                && not_last(&units, &child, false)
+                                && shrink(&child, &reclaimed)
                         }
+                        (Release, Release) => scratch && !kept && reclaimed == child,
                         _ => false,
                     }
             }
-            (Held { phase: Release, .. }, after) => after == unallocated,
+            (
+                Held {
+                    phase: Initializing | Release,
+                    scratch: false,
+                    ..
+                },
+                after,
+            ) => after == unallocated,
             _ => false,
         }),
         remaining: Rc::new(move |observation| match observation {
             Unallocated { .. } => Some(1),
-            Held { phase, child, .. } => match phase {
-                Empty | Absent => Some(2),
-                Child | Complete | Reclaim => rest(child)?.checked_add(1),
-                Release => Some(1),
+            Held {
+                phase,
+                scratch,
+                child,
+                ..
+            } => match phase {
+                Initializing => Some(1),
+                Empty | Absent => Some(2 + usize::from(*scratch)),
+                Child | Ready | Published | Complete | Reclaim => {
+                    rest(child)?.checked_add(1 + usize::from(*scratch))
+                }
+                Release => Some(1 + usize::from(*scratch)),
             },
         }),
-        // The metadata block, then the payload's, which hold nothing until
-        // its own construction acquires them and nothing once reclaimed.
+        // Metadata is acquisition 0, scratch is 1. Child acquisitions keep
+        // their original indices even after scratch is released.
         permits: Rc::new(move |observation| match observation {
             Unallocated { .. } => Some(Vec::new()),
-            Held { child, .. } => after_own(1, &claims, child),
+            Held { scratch, child, .. } => Some(
+                core::iter::once(0)
+                    .chain(scratch.then_some(1))
+                    .chain(claims(child)?.into_iter().map(|claim| claim + 2))
+                    .collect(),
+            ),
         }),
         physical: Rc::new(move |observation| match observation {
             Unallocated { .. } => Some(Vec::new()),
-            Held { child, .. } => after_own(1, &allocations, child),
+            Held { scratch, child, .. } => Some(
+                core::iter::once(0)
+                    .chain(scratch.then_some(1))
+                    .chain(allocations(child)?.into_iter().map(|claim| claim + 2))
+                    .collect(),
+            ),
         }),
     }
 }

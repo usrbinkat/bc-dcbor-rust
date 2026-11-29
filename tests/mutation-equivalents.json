@@ -1,24 +1,6 @@
 [
   {
     "domain": "all-features",
-    "file": "src/bounded/decode/construction/in_place/optional.rs",
-    "mutation": "replace <impl Placeholder for String>::placeholder -> Self with Default::default()",
-    "source": "String::new()",
-    "mutated": "Default::default() /* ~ changed by cargo-mutants ~ */",
-    "rationale": "String's Default is String::new(): the same empty, unallocated value, so no behavior distinguishes the two expressions.",
-    "scope": "The concrete type String; not a claim about new() and Default for other types."
-  },
-  {
-    "domain": "all-features",
-    "file": "src/bounded/decode/construction/in_place/optional.rs",
-    "mutation": "replace <impl Placeholder for Vec<T>>::placeholder -> Self with Default::default()",
-    "source": "Vec::new()",
-    "mutated": "Default::default() /* ~ changed by cargo-mutants ~ */",
-    "rationale": "Vec<T>'s Default is Vec::new(): the same empty, unallocated value, so no behavior distinguishes the two expressions.",
-    "scope": "The concrete type Vec<T>, every T; not a claim about new() and Default for other types."
-  },
-  {
-    "domain": "all-features",
     "file": "src/bounded/decode/construction/in_place/btree.rs",
     "mutation": "replace > with >=",
     "source": "const DISPATCH_DEPTH: usize = if K::DISPATCH_DEPTH > V::DISPATCH_DEPTH {",

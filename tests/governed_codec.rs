@@ -4,6 +4,38 @@
 use dcbor::bounded::governance::Governor;
 use dcbor::bounded::{BoundedError, Ceilings, LimitRefusal};
 
+#[cfg(feature = "derive")]
+#[test]
+fn unit_schemas_delegate_null_validation_and_cleanup() {
+    #[derive(Debug, PartialEq, dcbor::CBORBoundedDecodable)]
+    #[repr(align(64))]
+    struct Aligned;
+
+    #[derive(Debug, PartialEq, dcbor::CBORBoundedDecodable)]
+    #[cbor(tag = 42)]
+    struct TaggedUnit;
+
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut serialization = governor.serialization(Ceilings::UNLIMITED);
+    let native = serialization.decode::<()>(b"\xf6").unwrap();
+    let aligned = serialization.decode::<Aligned>(b"\xf6").unwrap();
+    let tagged = serialization.decode::<TaggedUnit>(b"\xd8\x2a\xf6").unwrap();
+    assert_eq!(native.value(), &());
+    assert_eq!(aligned.value(), &Aligned);
+    assert_eq!(tagged.value(), &TaggedUnit);
+    drop((native, aligned, tagged));
+    assert_eq!(serialization.usage().live, 0);
+
+    for wire in [&b"\x00"[..], &b"\x80"[..], &b"\xf5"[..]] {
+        assert!(serialization.decode::<()>(wire).is_err());
+        assert!(serialization.decode::<Aligned>(wire).is_err());
+        assert_eq!(serialization.usage().live, 0);
+    }
+    assert!(serialization.decode::<TaggedUnit>(b"\xd8\x2a\x00").is_err());
+    assert!(serialization.decode::<TaggedUnit>(b"\xd8\x2b\xf6").is_err());
+    assert_eq!(governor.live_bytes(), 0);
+}
+
 #[test]
 fn results_outlive_the_call_and_release_on_another_thread() {
     let governor = Governor::new(Ceilings::UNLIMITED);
@@ -245,5 +277,95 @@ fn derived_records_need_only_schema_and_policy() {
     assert!(serialization.decode::<Record>(unknown).is_err());
     drop((encoded, decoded, reencoded));
     assert_eq!(serialization.usage().live, 0);
+    assert_eq!(governor.live_bytes(), 0);
+}
+
+#[cfg(feature = "derive")]
+#[test]
+fn inline_optional_records_retain_custody_through_validation_and_sharing() {
+    use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, InlineText};
+    use std::sync::Arc;
+
+    #[derive(Debug, PartialEq, CBORBoundedEncodable, CBORBoundedDecodable)]
+    #[cbor(closed)]
+    struct Record {
+        #[cbor(n = 0)]
+        label: InlineText<16>,
+        #[cbor(n = 1)]
+        values: Option<Vec<u64>>,
+    }
+
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut serialization = governor.serialization(Ceilings::UNLIMITED);
+    let expected = Record {
+        label: InlineText::try_from_str("é").unwrap(),
+        values: Some(vec![7, 8]),
+    };
+    let encoded = serialization.encode(&expected).unwrap();
+    assert_eq!(encoded.as_ref(), b"\xa2\x00\x62\xc3\xa9\x01\x82\x07\x08");
+    let decoded = serialization.decode::<Record>(encoded.as_ref()).unwrap();
+    assert_eq!(decoded.value(), &expected);
+    // Domain validation borrows the value; the complete governed owner is
+    // shared. Arc's control block is ordinary application storage.
+    assert!(!decoded.value().label.is_empty());
+    let shared = Arc::new(decoded);
+    let worker = Arc::clone(&shared);
+    serialization.cancellation().cancel();
+    drop((serialization, encoded));
+    std::thread::spawn(move || {
+        assert_eq!(worker.value().values.as_deref(), Some(&[7, 8][..]));
+    })
+    .join()
+    .unwrap();
+    assert!(governor.live_bytes() > 0);
+    assert_eq!(shared.value(), &expected);
+    drop(shared);
+    assert_eq!(governor.live_bytes(), 0);
+}
+
+#[test]
+fn inline_optional_rejection_and_release_preserve_lifetime_authorization() {
+    use dcbor::InlineText;
+
+    let measuring = Governor::new(Ceilings::UNLIMITED);
+    drop(
+        measuring
+            .decode::<Option<InlineText<16>>>(b"\x62\xc3\xa9", Ceilings::UNLIMITED)
+            .unwrap(),
+    );
+    let requested = measuring.requested_bytes();
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut serialization = governor.serialization(Ceilings {
+        requested,
+        ..Ceilings::UNLIMITED
+    });
+    let decoded = serialization
+        .decode::<Option<InlineText<16>>>(b"\x62\xc3\xa9")
+        .unwrap();
+    assert_eq!(decoded.value().as_ref().unwrap().as_str(), "é");
+    drop(decoded);
+    assert_eq!(serialization.usage().live, 0);
+    assert_eq!(serialization.usage().requested, requested);
+    assert!(
+        serialization
+            .decode::<Option<InlineText<16>>>(b"\x62\xc3\xa9")
+            .is_err()
+    );
+    assert_eq!(serialization.usage().requested, requested);
+    assert_eq!(governor.live_bytes(), 0);
+
+    for wire in [&b"\x64abcd"[..], &b"\x01"[..]] {
+        assert!(
+            governor
+                .decode::<Option<InlineText<3>>>(wire, Ceilings::UNLIMITED)
+                .is_err()
+        );
+        assert_eq!(governor.live_bytes(), 0);
+    }
+    let absent = governor
+        .decode::<Option<InlineText<0>>>(b"\xf6", Ceilings::UNLIMITED)
+        .unwrap();
+    assert!(absent.value().is_none());
+    drop(absent);
     assert_eq!(governor.live_bytes(), 0);
 }

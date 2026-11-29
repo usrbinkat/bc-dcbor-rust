@@ -816,6 +816,33 @@ impl<T> Place<T, Build> {
     }
 }
 
+impl<T> Place<T, Observe> {
+    /// Observe a part selected from an initialized value without creating an
+    /// exclusive reference to the value or its payload.
+    ///
+    /// The projection is valid only for this observation. It must not be
+    /// retained in construction state or converted into a writable place.
+    ///
+    /// # Safety
+    /// The value is initialized and `custody` is its own. `project` returns
+    /// a shared reference into that value. The returned place is used only
+    /// while the value remains initialized at this address and its custody
+    /// excludes mutation.
+    pub(crate) unsafe fn reach<C: ?Sized, F>(
+        self,
+        custody: &C,
+        project: impl FnOnce(&T) -> Option<&F>,
+    ) -> Option<Peek<F>> {
+        // SAFETY: the caller establishes initialization and the custody
+        // pairing. The shared projection cannot invalidate existing readers.
+        let value = unsafe { self.get(custody) };
+        project(value).map(|part| Place {
+            place: NonNull::from(part).cast(),
+            mode: PhantomData,
+        })
+    }
+}
+
 /// A value's [`Place`] together with the custody paired with it, borrowed
 /// exclusively for `'c`: the one form in which construction, cleanup and
 /// counting receive a destination.

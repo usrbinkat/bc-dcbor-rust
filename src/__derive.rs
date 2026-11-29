@@ -1,8 +1,9 @@
 //! The functions the symbolic derives' expansions call (`dcbor-derive`,
 //! `CBOREncodable` and `CBORDecodable`). Public, because every expansion in
-//! a user's crate calls it, and hidden from the documentation, because no
-//! user calls it directly: a cross-crate interface between `dcbor` and
-//! `dcbor-derive`. Its signatures change only together with the derive's
+//! a user's crate calls it. Documentation hiding does not restrict access:
+//! these safe functions enforce their contracts for any caller. This is a
+//! cross-crate interface between `dcbor` and `dcbor-derive`. Its signatures
+//! change only together with the derive's
 //! generator, in the same change; the derive's trybuild pass fixtures
 //! (`dcbor-derive/tests/ui/pass`), which build and run expansions against
 //! this crate, are the compatibility check.

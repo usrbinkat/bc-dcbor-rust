@@ -9,9 +9,10 @@ use core::{
     ptr::{self, NonNull},
 };
 
-/// Optional stable storage for payloads that cannot use a bounded native
-/// `Option<T>` placeholder. Construction publishes the pointer only after T is
-/// initialized. Its enclosing decode record owns incremental reclamation.
+/// Optional stable storage for payloads whose native `Option<T>` is wider than
+/// one indivisible publication write (one quantum). Construction publishes the
+/// pointer only after T is initialized. Its enclosing decode record owns
+/// incremental reclamation.
 ///
 /// The allocator parameter identifies the reservation stored with the payload.
 /// Access is borrowed; there is no by-value extraction or synchronous Drop path.
@@ -238,8 +239,8 @@ type Payload<T, A> = <T as Reclaim<A>>::State;
 // built in its block and the view published, or `None` decided. escape: the
 // payload block is held by the state's installed handle and never returned.
 // provenance: the payload's slot is paired in place from its block for the
-// block's whole life; no native Option<T> layout or placeholder is required,
-// irrespective of T size. order: a build once cleanup began (`Reclaim`,
+// block's whole life; no native Option<T> layout is read and no move of T is
+// made, irrespective of T size. order: a build once cleanup began (`Reclaim`,
 // `Clean`) or past completion is refused `PlanMismatch`, nothing changed.
 // cost: `cost` of the option's parts plus `T::COST`.
 unsafe impl<T: InPlace<A>, A: Allocator> InPlace<A> for StableOption<T, A> {

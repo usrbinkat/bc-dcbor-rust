@@ -39,7 +39,7 @@ use dcbor::bounded::decode::construction::in_place::Transferable;
 use dcbor::bounded::decode::decode_typed;
 use dcbor::cddl::document;
 use dcbor::prelude::*;
-use dcbor::{AsciiText, CBORBoundedDecodable, CBORCddl, CBORCodable, FixedBytes};
+use dcbor::{AsciiText, CBORBoundedDecodable, CBORCddl, CBORCodable, FixedBytes, InlineText};
 use dcbor_cddl_check::{Decoder, findings, mutations};
 use std::collections::BTreeMap;
 
@@ -182,6 +182,15 @@ struct Label {
     name: AsciiText,
     #[cbor(n = 1)]
     alias: Option<AsciiText>,
+}
+
+#[derive(CBORCodable, CBORBoundedDecodable, CBORCddl)]
+#[cbor(closed)]
+struct InlineLabel {
+    #[cbor(n = 0)]
+    name: InlineText<4>,
+    #[cbor(n = 1)]
+    alias: Option<InlineText<3>>,
 }
 
 /// A table field: decoded symbolically only (the bounded B-tree binding is
@@ -444,6 +453,25 @@ fn every_finding() -> Vec<String> {
     );
     check(
         all_ref,
+        "InlineLabel",
+        document::<InlineLabel>(),
+        vec![
+            encoded(InlineLabel {
+                name: InlineText::try_from_str("éé").unwrap(),
+                alias: Some(InlineText::try_from_str("€").unwrap()),
+            }),
+            encoded(InlineLabel {
+                name: InlineText::try_from_str("").unwrap(),
+                alias: None,
+            }),
+        ],
+        &[
+            ("symbolic", &symbolic::<InlineLabel>),
+            ("bounded", &bounded::<InlineLabel>),
+        ],
+    );
+    check(
+        all_ref,
         "Ledger",
         document::<Ledger>(),
         vec![
@@ -534,6 +562,11 @@ fn every_fixtures_document_is_its_schema_in_rfc_8610() {
         document::<Label>(),
         "dcbor-root = Label\n\
          Label = { 0: tstr .regexp \"[\\u0000-\\u007F]*\", ? 1: tstr .regexp \"[\\u0000-\\u007F]*\" }\n"
+    );
+    assert_eq!(
+        document::<InlineLabel>(),
+        "dcbor-root = InlineLabel\n\
+         InlineLabel = { 0: tstr .size (0..4), ? 1: tstr .size (0..3) }\n"
     );
     assert_eq!(
         document::<Ledger>(),

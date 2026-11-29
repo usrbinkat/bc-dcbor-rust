@@ -3,8 +3,7 @@ extern crate alloc;
 use super::ByteString;
 use crate::bounded::decode::construction::{
     in_place::{
-        BindingContext, Building, Built, ConstructionCost, InPlace, Placeholder, rejected,
-        reported,
+        BindingContext, Building, Built, ConstructionCost, InPlace, rejected, reported,
         text::{
             Buffer, BufferState, buffer_cost, buffer_permits, buffer_remaining, copy_buffer,
             reclaim_buffer,
@@ -16,15 +15,6 @@ use crate::bounded::decode::construction::{
 use crate::bounded::decode::{ConstructResult, Kind};
 use crate::bounded::{Allocator, BoundedResult, CustodySink, PermitsObserved};
 use alloc::vec::Vec;
-
-// SAFETY: resources: an empty native byte buffer owns no allocation and has
-// no element destructor. bounded: `Vec::new` allocates nothing and writes a
-// fixed-size header.
-unsafe impl Placeholder for ByteString {
-    fn placeholder() -> Self {
-        Self(Vec::new())
-    }
-}
 
 // SAFETY: an empty byte string owns no allocation; its vector is its own,
 // and dropping it frees only that vector; any bytes are a valid byte string,

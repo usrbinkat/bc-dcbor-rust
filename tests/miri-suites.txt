@@ -29,6 +29,8 @@
 # both domains: with std it is `std::process::abort`, without it a panic
 # while panicking, code the all-features build never compiles.
 all-features lib bounded::decode::construction::in_place
+all-features lib checked_text::tests::
+all-features test governed_codec
 all-features test owned_input
 all-features test owned_inspection
 all-features test owned_decode

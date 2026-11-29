@@ -159,6 +159,7 @@ pub use set::{Set, SetIter};
 mod string;
 
 mod checked_text;
+pub use checked_text::{InlineText, TextCapacityError};
 
 mod stabilized_text;
 pub use stabilized_text::{StabilizedText, UNICODE_VERSION, is_assigned};

@@ -1937,8 +1937,6 @@ const UNSAFE_TRAITS: &[(&str, &[&str])] = &[
     ("DecodeInput", &["bytes"]),
     // `src/bounded/decode/construction/operation.rs`.
     ("Task", &["prefix", "advance", "detail", "provenance"]),
-    // `src/bounded/decode/construction/in_place/optional.rs`.
-    ("Placeholder", &["resources", "bounded"]),
     // `src/bounded/decode/construction/in_place/btree.rs`.
     ("TreeKey", &["view", "order", "variant", "span"]),
     // `src/bounded/decode/construction/in_place/enumeration.rs`.
@@ -2058,6 +2056,11 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "TransferableSchema",
         "FixedBytes < N >",
     ),
+    (
+        "crate::checked_text",
+        "TransferableSchema",
+        "InlineText < N >",
+    ),
     ("crate::map", "Entries", "Map"),
     (
         "dcbor-derive/src/encoding.rs",
@@ -2101,10 +2104,6 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (IN_PLACE, "InPlace", "macro_rules! integers"),
     (SCALARS, "Reclaim", "macro_rules! scalar"),
     (SCALARS, "InPlace", "macro_rules! scalar"),
-    (SCALARS, "Placeholder", "macro_rules! scalar"),
-    (OPTIONAL, "Placeholder", "macro_rules! scalars"),
-    (OPTIONAL, "Placeholder", "String"),
-    (OPTIONAL, "Placeholder", "Vec < T >"),
     (OPTIONAL, "Reclaim", "Option < T >"),
     (OPTIONAL, "InPlace", "Option < T >"),
     (
@@ -2139,11 +2138,6 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     ),
     (
         "crate::bounded::decode::construction::in_place::checked",
-        "Placeholder",
-        "StabilizedText",
-    ),
-    (
-        "crate::bounded::decode::construction::in_place::checked",
         "Reclaim",
         "AsciiText",
     ),
@@ -2152,14 +2146,8 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
         "InPlace",
         "AsciiText",
     ),
-    (
-        "crate::bounded::decode::construction::in_place::checked",
-        "Placeholder",
-        "AsciiText",
-    ),
     (FIXED, "Reclaim", "FixedBytes < N >"),
     (FIXED, "InPlace", "FixedBytes < N >"),
-    (FIXED, "Placeholder", "FixedBytes < N >"),
     (BTREE, "InPlace", "BTreeMap < K , V >"),
     (BTREE, "Reclaim", "BTreeMap < K , V >"),
     (BTREE, "TreeKey", "String"),
@@ -2172,7 +2160,8 @@ const UNSAFE_IMPLS: &[(&str, &str, &str)] = &[
     (VECTOR, "Reclaim", "[T ; N]"),
     (TEXT, "Reclaim", "String"),
     (TEXT, "InPlace", "String"),
-    (BYTES, "Placeholder", "ByteString"),
+    (TEXT, "Reclaim", "crate :: InlineText < N >"),
+    (TEXT, "InPlace", "crate :: InlineText < N >"),
     (BYTES, "InPlace", "ByteString"),
     (BYTES, "Reclaim", "ByteString"),
     (RECORDS, "Payload", "expand"),
@@ -3256,6 +3245,11 @@ const BOUNDARY_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
         "crate::bounded::decode::construction::in_place::text",
         "buffer_cost",
+        "the construction cost algebra",
+    ),
+    (
+        "crate::bounded::decode::construction::in_place::text",
+        "inline_cost",
         "the construction cost algebra",
     ),
     (

@@ -41,6 +41,28 @@ impl core::fmt::Debug for Encoded {
 ///
 /// The value may outlive the serialization scope that constructed it. Its
 /// destructor uses the codec's terminal cleanup, including after cancellation.
+/// Domain validation borrows [`Self::value`]; a validated application wrapper
+/// retains this owner. Validation itself is application work, outside codec
+/// accounting. An application may share the complete owner with `Arc`; that
+/// control block is application storage.
+///
+/// Mutation cannot replace storage behind the retained custody:
+///
+/// ```compile_fail
+/// use dcbor::bounded::governance::Decoded;
+/// fn replace(decoded: &mut Decoded<String>) {
+///     decoded.value_mut().clear();
+/// }
+/// ```
+///
+/// Nor can the value be extracted from its cleanup owner:
+///
+/// ```compile_fail
+/// use dcbor::bounded::governance::Decoded;
+/// fn extract(decoded: Decoded<String>) -> String {
+///     decoded.into_inner()
+/// }
+/// ```
 pub struct Decoded<T: Decodable> {
     inner: TypedValue<'static, ByteString, T, OperationBudget>,
 }

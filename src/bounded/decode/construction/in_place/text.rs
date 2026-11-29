@@ -248,7 +248,145 @@ unsafe impl Buffer for String {
 }
 
 /// Copying source bytes into the buffer: one value and at most a quantum.
-const COPY: Capped<Caller> = Capped::new(Caller, 1, stable::QUANTUM as u64);
+pub(super) const COPY: Capped<Caller> = Capped::new(Caller, 1, stable::QUANTUM as u64);
+
+/// Initialize one window of inline byte storage, padding unused capacity with
+/// zeroes. Partial text is never exposed, so windows may split UTF-8 scalars.
+///
+/// # Safety
+/// `destination` denotes `capacity` exclusive writable bytes disjoint from
+/// `source`. The owner retains partial-initialization custody until all windows
+/// finish. This function never constructs a reference to partially written data.
+pub(super) unsafe fn copy_inline<A: Allocator>(
+    source: &[u8],
+    destination: *mut u8,
+    capacity: usize,
+    start: usize,
+    a: &mut A,
+) -> BoundedResult<usize, A> {
+    let capacity_bound = Bound::new(Predicate::Payload, capacity);
+    if capacity_bound.exceeded(a, source.len()) || capacity_bound.exceeded(a, start) {
+        return Err(BoundedError::PlanMismatch);
+    }
+    let end = start + Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(a, capacity - start);
+    let copied_end = Bound::new(Predicate::Payload, end).clamp(a, source.len());
+    let copying = boundary!(a, Predicate::Payload, copied_end, start).is_gt();
+    let padding = if copying { copied_end } else { start };
+    COPY.admit(a, (end - start) as u64)?;
+    // SAFETY: the checked window lies within the destination. The source copy
+    // ends at its length, and padding covers the rest of this window only.
+    unsafe {
+        if copying {
+            core::ptr::copy_nonoverlapping(
+                source.as_ptr().add(start),
+                destination.add(start),
+                copied_end - start,
+            );
+        }
+        core::ptr::write_bytes(destination.add(padding), 0, end - padding);
+    }
+    Ok(end)
+}
+
+/// Inline capacity is initialized once, followed by the length's publication
+/// and one cleanup unit. All work is fixed by the carrier's capacity.
+const fn inline_cost<const N: usize>() -> Option<ConstructionCost> {
+    let windows = (N as u64).div_ceil(COPY.cap());
+    let copies = Unit::new(Caller, cost!(windows.checked_mul(COPY.values())), N as u64).bound();
+    let published = cost!(copies.checked_add(sized::<usize>().bound()));
+    Some(ConstructionCost::fixed(cost!(
+        published.checked_add(STEP_COST)
+    )))
+}
+
+// SAFETY: initial: FixedState::INITIAL owns no resources. state: copied and
+// complete track initialization; bytes and length require no destructor.
+// admission: cleanup admits STEP before resetting the state. cleanup: no
+// allocation, pointer access, or destructor is needed. done: the value owns
+// nothing outside its enclosing storage. order: every state has the same
+// cleanup, and observations read only state. depth: a leaf. count: one call.
+unsafe impl<A: Allocator, const N: usize> Reclaim<A> for crate::InlineText<N> {
+    type State = FixedState;
+    const INITIAL: Self::State = FixedState::INITIAL;
+
+    fn reclaim_step(
+        slot: Slot<'_, Self, Self::State>,
+        cleanup: &mut Cleanup<'_, A>,
+    ) -> BoundedResult<Reclaimed, A> {
+        // The inline byte carrier has the same resource-free cleanup as a
+        // fixed byte string; no value projection is required.
+        let (_, state) = slot.into_parts();
+        state.reclaim(cleanup)
+    }
+
+    fn remaining(_: PeekSlot<'_, Self, Self::State>) -> Option<u64> {
+        Some(1)
+    }
+
+    fn observe_permits(
+        _: PeekSlot<'_, Self, Self::State>,
+        _: &mut dyn CustodySink<A::Permit>,
+    ) -> PermitsObserved {
+        PermitsObserved::Complete
+    }
+}
+
+// SAFETY: admission: capacity rejection, each inline window, and the length
+// write are admitted first. state: every copied window advances FixedState;
+// completion follows the length write. done: all N bytes are initialized,
+// the prefix is validated source text, and the length is at most N. escape:
+// no projection is retained. provenance: raw field projections come from the
+// current slot. order: complete and out-of-range progress are refused without
+// writes. cost: inline_cost covers every initialized byte and publication.
+unsafe impl<A: Allocator, const N: usize> InPlace<A> for crate::InlineText<N> {
+    const COST: ConstructionCost = crate::const_cost!(inline_cost::<N>());
+    const WIRE: crate::bounded::decode::Options = crate::bounded::decode::Options::TEXT;
+
+    fn build_step<'b>(
+        ctx: BindingContext<'b, '_, '_, '_, Self, A>,
+        a: &mut A,
+    ) -> ConstructResult<Building<'b, Self>, A> {
+        let Some(Kind::Text(text)) = ctx.node().map(|node| node.kind()) else {
+            return rejected(a);
+        };
+        let assembly = ctx.assembly();
+        let mut slot = ctx.into_slot();
+        let (place, state) = slot.parts();
+        if state.complete {
+            return Err(BoundedError::PlanMismatch.into());
+        }
+        if Bound::new(Predicate::Payload, N).exceeded(a, text.len()) {
+            STEP.admit(a)?;
+            return Err(crate::bounded::decode::DecodeError::Invalid(
+                crate::TextCapacityError {
+                    capacity: N,
+                    actual: text.len(),
+                }
+                .into(),
+            ));
+        }
+        if Bound::new(Predicate::Payload, N).exceeded(a, state.copied) {
+            return Err(BoundedError::PlanMismatch.into());
+        }
+        // SAFETY: this slot exclusively owns aligned, possibly uninitialized
+        // InlineText storage; the projections do not borrow the value.
+        let (bytes, len) = unsafe { Self::storage(place.as_ptr(state)) };
+        if state.copied != N {
+            // SAFETY: the carrier owns N inline bytes disjoint from the parsed
+            // source; only completion exposes them as a value.
+            state.copied = unsafe { copy_inline(text.as_bytes(), bytes, N, state.copied, a)? };
+            return Ok(Building::Progress);
+        }
+        sized::<usize>().admit(a)?;
+        // SAFETY: every array byte is initialized and the validated UTF-8
+        // prefix fits; this final field write completes the value.
+        unsafe { len.write(text.len()) };
+        state.complete = true;
+        // SAFETY: both fields are initialized and no construction projection
+        // survives this call.
+        Ok(Building::Done(unsafe { assembly.assemble() }))
+    }
+}
 
 /// The bytes a window of at most `cap` bytes over a text covers at least
 /// whenever it is not the text's last: `cap` less the continuation bytes it

@@ -296,20 +296,29 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
     // reference, and the newtype's state, which is the field's own.
     // Construction, cleanup and the cleanup count all project the field
     // through this one expression.
-    let child = field.map(|ty| {
+    let unit_type: Type = syn::parse_quote!(());
+    let child_type = field.unwrap_or(&unit_type);
+    let child = {
+        let ty = child_type;
         // The projection itself, in an unsafe context its user supplies.
+        let project = if field.is_some() {
+            quote!(|value| ::core::ptr::addr_of_mut!((*value).0))
+        } else {
+            quote!(|value| value.cast::<()>())
+        };
         let child_raw = quote! {
-            slot.child(|value| ::core::ptr::addr_of_mut!((*value).0), |state| state)
+            slot.child(#project, |state| state)
         };
         let child_of = quote! {
-            // SAFETY: the compiler's projection of the newtype's one field,
-            // within the value, and the newtype's state, which is that
-            // field's own: a one-field struct has exactly its field's
-            // initialization and resource ownership.
+            // SAFETY: a newtype projects its one field through the compiler,
+            // pairing it with that field's own state. A unit struct projects
+            // () at the same address: both are inhabited and zero-sized, ()
+            // requires alignment one, and both use Written custody. The
+            // coherence guard excludes a user destructor.
             unsafe { #child_raw }
         };
         (ty, child_of, child_raw)
-    });
+    };
     // Construction takes the value's context (`__dcbor_ctx`); a newtype's
     // field is a part in the same bytes, from the same node, its context
     // projected from the value's and stepped through the engine's part
@@ -319,57 +328,28 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
     // engine, and by an untagged value's `build_step`, which reports
     // `Building` with the value's record minted from its context's assembly,
     // read before the context is consumed (`__dcbor_assembly`).
-    let (body, reclaim) = if let Some((ty, child_of, child_raw)) = &child {
-        (
-            quote! {
-                let mut __dcbor_ctx = __dcbor_ctx;
-                let __dcbor_index = __dcbor_ctx.index();
-                // SAFETY: the field's slot is the compiler's projection of
-                // the newtype's one field within the value's own slot, its
-                // state the newtype's, which is that field's own.
-                let __dcbor_field = match unsafe {
-                    __dcbor_ctx.part(__dcbor_index, |slot| {
-                        ::core::result::Result::Ok::<_, ::core::convert::Infallible>(#child_raw)
-                    })
-                } {
-                    ::core::result::Result::Ok(field) => field,
-                    ::core::result::Result::Err(never) => match never {},
-                };
-                let __dcbor_built = __i::build_part::<#ty, #a>(__dcbor_field, allocator)?;
-            },
-            quote! {
-                dcbor::bounded::decode::construction::in_place::reclaim_part::<#ty, #a>(#child_of, cleanup)
-            },
-        )
-    } else {
-        (
-            quote! {
-                let __dcbor_node = __dcbor_ctx.node();
-                let mut slot = __dcbor_ctx.into_slot();
-                let (place, state) = slot.parts();
-                if *state != dcbor::bounded::decode::construction::reclamation::Written::Empty {
-                    return ::core::result::Result::Err(dcbor::bounded::BoundedError::PlanMismatch.into());
-                }
-                dcbor::bounded::decode::construction::in_place::step(allocator)?;
-                if !matches!(
-                    __dcbor_node.map(|node| node.kind()),
-                    ::core::option::Option::Some(dcbor::bounded::decode::Kind::Null)
-                ) { return ::core::result::Result::Err(dcbor::bounded::decode::wrong_type()); }
-                // SAFETY: the slot pairs the place with this state, which is
-                // empty; a unit struct is zero-sized and has no fields to
-                // initialize.
-                unsafe { place.write(state, Self) };
-                *state = dcbor::bounded::decode::construction::reclamation::Written::Initialized;
-                let __dcbor_built = __i::Built::Done;
-            },
-            quote! {
-                let mut slot = slot;
-                dcbor::bounded::decode::construction::in_place::step(cleanup)?;
-                *slot.custody() = dcbor::bounded::decode::construction::reclamation::Written::Empty;
-                Ok(__r::Reclaimed::Done)
-            },
-        )
-    };
+    let (ty, child_of, child_raw) = &child;
+    let (body, reclaim) = (
+        quote! {
+            let mut __dcbor_ctx = __dcbor_ctx;
+            let __dcbor_index = __dcbor_ctx.index();
+            // SAFETY: the newtype's compiler-projected field, or the
+            // unit struct's zero-sized (), is paired with its own
+            // state. The projection preserves the parent's provenance.
+            let __dcbor_field = match unsafe {
+                __dcbor_ctx.part(__dcbor_index, |slot| {
+                    ::core::result::Result::Ok::<_, ::core::convert::Infallible>(#child_raw)
+                })
+            } {
+                ::core::result::Result::Ok(field) => field,
+                ::core::result::Result::Err(never) => match never {},
+            };
+            let __dcbor_built = __i::build_part::<#ty, #a>(__dcbor_field, allocator)?;
+        },
+        quote! {
+            dcbor::bounded::decode::construction::in_place::reclaim_part::<#ty, #a>(#child_of, cleanup)
+        },
+    );
     let build = quote! {
         #body
         ::core::result::Result::Ok(__dcbor_built)
@@ -381,33 +361,21 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
         // at the context's place: a newtype's one field by a `Done` whose
         // record, confined by its brand to this step, `build_part` verified
         // against the field's place, projected from this value's; a unit
-        // struct, zero-sized, by its admitted write recorded `Initialized`.
+        // struct by the same verified delegation to the library's () binding.
         // A build never follows the value's cleanup: its state is refused
         // once written, and its owner refuses a build once cleanup began.
         ::core::result::Result::Ok(unsafe { __i::reported(__dcbor_built, __dcbor_assembly) })
     };
     // The untagged value's remaining cleanup calls: the field's own for a
     // newtype; one for a unit struct, whose cleanup is one step.
-    let untagged_remaining = match &child {
-        Some((ty, child_of, _)) => quote! {
-            dcbor::bounded::decode::construction::in_place::remaining_part::<#ty, #a>(#child_of)
-        },
-        None => quote! {
-            let _ = slot;
-            ::core::option::Option::Some(1)
-        },
+    let untagged_remaining = quote! {
+        dcbor::bounded::decode::construction::in_place::remaining_part::<#ty, #a>(#child_of)
     };
     // The untagged value's permits, reported inside the caller's open
     // group: the field's own for a newtype, through the same projection;
     // none for a unit struct.
-    let untagged_permits = match &child {
-        Some((ty, child_of, _)) => quote! {
-            dcbor::bounded::decode::construction::in_place::observe_part::<#ty, #a>(#child_of, sink)
-        },
-        None => quote! {
-            let _ = (slot, sink);
-            dcbor::bounded::PermitsObserved::Complete
-        },
+    let untagged_permits = quote! {
+        dcbor::bounded::decode::construction::in_place::observe_part::<#ty, #a>(#child_of, sink)
     };
     let sink_of =
         quote!(&mut dyn dcbor::bounded::CustodySink<<#a as dcbor::bounded::Releasing>::Permit>);
@@ -444,7 +412,6 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
                     slot: #slot,
                     cleanup: #cleanup_of,
                 ) -> dcbor::bounded::BoundedResult<dcbor::bounded::decode::construction::reclamation::Reclaimed, #a> {
-                    use dcbor::bounded::decode::construction::reclamation as __r;
                     #reclaim
                 }
                 fn remaining_payload(slot: #peek) -> ::core::option::Option<u64> {
@@ -458,23 +425,12 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
     } else {
         quote!()
     };
-    // A unit is one check step and one cleanup step (`in_place::step`); a
+    // A unit delegates to the library's () binding, including its cost; a
     // newtype is its field's construction in the same bytes. Every composed
     // cost is checked and unwrapped by `const_cost!`, so one that does not
     // fit in `u64` fails to compile where the type is first used.
-    let payload_cost = match field {
-        Some(ty) => {
-            quote!(<#ty as dcbor::bounded::decode::construction::in_place::InPlace<#a>>::COST)
-        }
-        None => quote!(dcbor::const_cost!(
-            match dcbor::bounded::decode::construction::in_place::STEP_COST.checked_mul(2) {
-                ::core::option::Option::Some(steps) => ::core::option::Option::Some(
-                    dcbor::bounded::decode::construction::in_place::ConstructionCost::fixed(steps),
-                ),
-                ::core::option::Option::None => ::core::option::Option::None,
-            }
-        )),
-    };
+    let payload_cost =
+        quote!(<#ty as dcbor::bounded::decode::construction::in_place::InPlace<#a>>::COST);
     let cost = if schema.tag.is_some() {
         quote!(
             dcbor::const_cost!(dcbor::bounded::decode::construction::in_place::tagged::cost::<#untagged, <#a as dcbor::bounded::Releasing>::Permit>(#payload_cost))
@@ -494,10 +450,7 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
     } else {
         (
             building,
-            quote! {
-                use dcbor::bounded::decode::construction::reclamation as __r;
-                #reclaim
-            },
+            reclaim,
             untagged_remaining,
             untagged_permits,
             untagged,
@@ -512,15 +465,15 @@ pub(super) fn expand(schema: &Schema<'_>) -> TokenStream2 {
         // SAFETY: admission, state, done, escape and order: the generated
         // code delegates initialization to the field's mandatory in-place
         // contract through the engine's part entries (`build_part`), or, for
-        // a tagged value, to `tagged::build`; a unit struct's one check unit
-        // is admitted before it writes nothing: admission: every unit is the
+        // a tagged value, to `tagged::build`; a unit struct delegates to ().
+        // admission: every unit is the
         // field's or the engine's, admitted first. state: the field's state,
         // carried in this one, records every write. done: `Done` exactly
         // when the field's construction is. escape: no place is returned or
         // kept. provenance: the generated projection (`addr_of_mut!`)
         // preserves the final address, a child of the slot's place. order:
         // the field's own refusals, and the session's, apply unchanged.
-        // cost: the field's `COST`, a unit's two steps, or the tagged
+        // cost: the field's `COST`, the () binding's, or the tagged
         // composition over either.
         unsafe impl #ig dcbor::bounded::decode::construction::in_place::InPlace<#a> for #name #tg #wc {
             const COST: dcbor::bounded::decode::construction::in_place::ConstructionCost = #cost;

@@ -152,41 +152,61 @@ configuration. Distinguish measurements, derivations and unmeasured hypotheses. 
 must retain explicit links to their corrections. The fork's performance evidence must be
 reproducible using its own public interfaces and standalone codec workloads.
 
-## Implementing the traits
+## Schema composition and application validation
 
-`Budget`, `Releasing`, `Allocator`, `InPlace`, `Reclaim`, `DecodeInput` and `Resumable` are trusted
-extension points: an implementation reports its own work with `Budget::traverse` before doing it,
-makes no allocation it has not requested, and states its own cost. A policy implementing `Releasing`
-states its cleanup admission, `Releasing::reclaim`, which every cleanup unit reaches through the
-engine's cleanup capability: it must not refuse cleanup for the foreground's lifetime allowances or
-deadline, or an operation could never return what it holds.
+Application schemas compose library carriers and derive `CBORBoundedEncodable` and
+`CBORBoundedDecodable`. The generated implementations delegate construction, admission and cleanup
+to the library engines. Application code selects policy and retains the returned `Decoded<T>`;
+domain validation borrows `Decoded::value()`. A validated wrapper keeps that complete owner,
+including when shared through `Arc`. The application's validation and the `Arc` control block are
+outside codec accounting.
 
-`Schema` (and the `unsafe` `Entries`) reports nothing itself. The engine admits every instruction it
-requests; an implementation keeps each instruction to constant work and announces any more it does
-before the instruction that needs it: `Instruction::Inspect` for values examined to choose the next
-instruction, `Entries::moves` for a cursor's node moves per step. A hash map hands its table to the
-engine (`Instruction::Buckets`): only the engine inspects its buckets, over the sealed set of tables
-whose bucket accessors this crate's forks provide, each window of controls admitted before it is
-inspected. The engine checks what it can observe (a counted map's count, an entry offered where no
-unordered map takes one, an encoding longer than its walked extent) and refuses a violation as
-`BoundedError::PlanMismatch`. Nothing can detect work an implementation does without announcing it.
+```rust
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, InlineText};
+use dcbor::bounded::governance::Decoded;
 
-A hand-written `InPlace` states its `COST` with the public cost helpers: `unit(bytes)` for one
-admitted unit of a value and `bytes` bytes, `held(bytes)` for an allocation held for the value's
-life, `ResourceBound::checked_add` and `checked_mul` and `ConstructionCost::checked_add` and
-`larger` to compose them, and `ConstructionCost::fixed`, `checked_per_byte` and `checked_children`.
-Every checked composition is `None` when a quantity does not fit in `u64`; a `COST` takes it through
-`const_cost!`, so an overflowing cost fails to compile where its binding is first used. Derived
-decoding bindings admit only through the public helpers built on this crate's charge rules
-(`bounded::decode::construction::in_place::step`) and state their costs from the same rules
-(`STEP_COST`), so a derived binding's runtime charge and its cost are one definition. Derived
-encoding admits nothing itself: it generates a `Schema`, announcing its optional fields' presence
-checks.
+#[derive(CBORBoundedDecodable, CBORBoundedEncodable)]
+#[cbor(closed)]
+pub struct Record {
+    #[cbor(n = 0)]
+    version: u64,
+    #[cbor(n = 1)]
+    name: InlineText<24>,
+    #[cbor(n = 2)]
+    note: Option<InlineText<24>>,
+}
 
-This repository lints every direct `Budget::traverse` and `Releasing::reclaim` call (`clippy.toml`),
-exempting only the route, the cleanup capability, and code standing in for a user implementation. A
-consumer crate can hold its own engine code to the same rule by adding the same `disallowed-methods`
-entry to its `clippy.toml`.
+pub struct ValidatedRecord {
+    decoded: Decoded<Record>,
+}
+
+impl ValidatedRecord {
+    pub fn new(decoded: Decoded<Record>) -> Result<Self, &'static str> {
+        let record = decoded.value();
+        if record.version != 1 {
+            return Err("unsupported version");
+        }
+        if record.name.is_empty() {
+            return Err("empty name");
+        }
+        Ok(Self { decoded })
+    }
+
+    pub fn value(&self) -> &Record {
+        self.decoded.value()
+    }
+}
+```
+
+Rejection drops the decoded owner and releases its governed storage. Successful validation retains
+that owner; it neither extracts nor replaces its value. Share the wrapper with
+`Arc<ValidatedRecord>` when needed. Validation runs after decoding, outside codec work accounting;
+no application callback runs inside construction. Application schemas supply no codec cost
+predictions, allocation permits or cleanup implementations.
+
+The macro-support interface is public because derive expansions run in another crate. Its unsafe
+operations retain their documented safety obligations; documentation hiding is not an access
+restriction. Supported carrier composition and derives are the application interface.
 
 ## Wire semantics
 
@@ -241,8 +261,8 @@ answers for one code point.
   of class `Invalid`. The text is then built and reclaimed exactly as a `String` is. Its `COST` is a
   `String`'s plus that check: one more value per window and every byte inspected once more.
 - Bounded encoding writes its text, as a `String` does.
-- `Option<StabilizedText>` decodes in bounded mode: its placeholder is the empty text
-  (`StabilizedText::empty`).
+- `Option<StabilizedText>` decodes in bounded mode: the text is built in governed scratch and moved
+  into `Some` once complete, as every native option's payload is.
 
 The assigned set is generated at build time (`build.rs`) from the package's one copy of that
 version's `DerivedAge.txt` (`data/unicode`), and the build fails unless its version equals the
@@ -267,9 +287,23 @@ text's canonical form never depends on Unicode data.
   binding, which refuses it as `DecodeError::Invalid(Error::NonAsciiText)`. The check is
   `StabilizedText`'s engine (`in_place/checked.rs`) under the ASCII rule: the same windows,
   admissions and `COST`.
-- `Option<AsciiText>` decodes in bounded mode, its placeholder the empty text.
+- `Option<AsciiText>` decodes in bounded mode, its text moved into `Some` once complete.
 - Its CDDL is `tstr .regexp "[\u0000-\u007F]*"`, checked against both decoders by the independent
   validator (`tests/cddl`).
+
+### Inline text
+
+`InlineText<N>` stores UTF-8 text inline with a capacity of `N` bytes, not characters.
+`try_from_str` rejects excess capacity with `TextCapacityError`; it does not impose ASCII or
+normalize application text. Encoding delegates to the existing text normalization engine. Governed
+decoding validates canonical wire text, copies and pads storage in admitted windows, and publishes
+its length only after initialization completes. No partial text is exposed.
+
+Derived schemas can use it directly, including optional fields. Native `Option<T>` constructs its
+child in governed scratch and admits the complete `Some(child)` publication before moving it. The
+complete native option must fit one publication quantum; `StableOption` supports larger payloads
+without moving them. A refused publication retains completed child custody for retry or cleanup. Its
+CDDL is `tstr .size (0..N)`.
 
 ### Fixed-length byte string
 

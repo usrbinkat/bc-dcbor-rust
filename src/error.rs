@@ -95,7 +95,9 @@ pub enum Error {
     /// U+0080. The parameter is the first such code point.
     #[error("code point U+{0:04X} is not ASCII")]
     NonAsciiText(u32),
-
+    /// Text exceeds its inline storage capacity.
+    #[error(transparent)]
+    TextCapacity(#[from] crate::TextCapacityError),
     /// The decoded CBOR item didn't consume all input data.
     /// The parameter contains the number of unused bytes.
     ///

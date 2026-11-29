@@ -5,23 +5,18 @@
 //! before it is copied. Nothing is allocated, so nothing is held, and
 //! cleanup is one unit whatever was copied: bytes need no destructor.
 
+use super::text::{COPY, copy_inline};
 use super::*;
-use crate::bounded::Capped;
-use crate::bounded::boundary::{Bound, Predicate};
 use crate::bounded::decode::DecodeError;
-use crate::bounded::decode::construction::stable;
 use crate::{Error, FixedBytes};
-
-/// Copying document bytes into the value: one value and at most a quantum.
-const COPY: Capped<Caller> = Capped::new(Caller, 1, stable::QUANTUM as u64);
 
 /// A fixed-length byte string's construction state: the bytes copied into
 /// the value's place so far, and whether the copy is complete. Plain data,
 /// acquiring nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FixedState {
-    copied: usize,
-    complete: bool,
+    pub(super) copied: usize,
+    pub(super) complete: bool,
 }
 
 impl FixedState {
@@ -30,6 +25,16 @@ impl FixedState {
         copied: 0,
         complete: false,
     };
+
+    /// Resource-free inline storage has one cleanup regardless of its prefix.
+    pub(super) fn reclaim<A: Allocator>(
+        &mut self,
+        cleanup: &mut Cleanup<'_, A>,
+    ) -> BoundedResult<Reclaimed, A> {
+        STEP.admit(cleanup)?;
+        *self = Self::INITIAL;
+        Ok(Reclaimed::Done)
+    }
 }
 
 /// What a fixed-length byte string's construction holds: the bytes copied
@@ -119,9 +124,7 @@ unsafe impl<A: Allocator, const N: usize> Reclaim<A> for FixedBytes<N> {
         mut slot: Slot<'_, Self, FixedState>,
         cleanup: &mut Cleanup<'_, A>,
     ) -> BoundedResult<Reclaimed, A> {
-        STEP.admit(cleanup)?;
-        *slot.custody() = FixedState::INITIAL;
-        Ok(Reclaimed::Done)
+        slot.custody().reclaim(cleanup)
     }
 
     /// One call, which is `Done`.
@@ -174,25 +177,10 @@ unsafe impl<A: Allocator, const N: usize> InPlace<A> for FixedBytes<N> {
                 actual: bytes.len(),
             }));
         }
-        let start = state.copied;
-        if Bound::new(Predicate::Payload, N).exceeded(a, start) {
-            return Err(BoundedError::PlanMismatch.into());
-        }
-        let end = start + Bound::new(Predicate::Quantum, stable::QUANTUM).clamp(a, N - start);
-        COPY.admit(a, (end - start) as u64)?;
-        // SAFETY: `start..end` lies within both the node's `N` bytes and the
-        // value's, which the transparent representation lays out as an
-        // array of `N` bytes from the place's start; bytes need no
-        // initialization before they are written and no drop when
-        // overwritten; the document's bytes and the destination are distinct
-        // allocations, and the write is admitted above.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                bytes[start..end].as_ptr(),
-                place.as_ptr(state).cast::<u8>().add(start),
-                end - start,
-            );
-        }
+        // SAFETY: the transparent representation is exactly N writable bytes;
+        // the document is disjoint and the copy engine admits each window.
+        let end =
+            unsafe { copy_inline(bytes, place.as_ptr(state).cast::<u8>(), N, state.copied, a)? };
         state.copied = end;
         if end != N {
             return Ok(Building::Progress);
@@ -201,16 +189,6 @@ unsafe impl<A: Allocator, const N: usize> InPlace<A> for FixedBytes<N> {
         // SAFETY: every one of the value's `N` bytes was written by an
         // admitted copy, and `complete` records it.
         Ok(Building::Done(unsafe { assembly.assemble() }))
-    }
-}
-
-// SAFETY: resources: an array of bytes owns nothing and has no destructor.
-// bounded: one constant of the type's fixed size, independent of any child
-// count; its write extent is checked where an option of it is used
-// (`sized`).
-unsafe impl<const N: usize> Placeholder for FixedBytes<N> {
-    fn placeholder() -> Self {
-        FixedBytes::new([0; N])
     }
 }
 

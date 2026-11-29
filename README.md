@@ -244,12 +244,22 @@ have been removed. `CBORBoundedDecodable` generates in-place bindings and a guar
 user-defined synchronous `Drop`. Enum construction requires an explicit supported representation:
 `repr(C)`, `repr(u8)`, or `repr(C, u8)`.
 
-Native `Option<T>` requires `in_place::Placeholder`: a resource-free value whose initialization and
-native option representation fit 64 bytes. For larger payloads, `in_place::StableOption<T, A>`
-stores a pointer to separately allocated stable payload storage. It initializes the child in place
-and publishes that pointer after completion. `as_ref()` exposes the optional borrowed payload. Its
-child allocation and reservation remain in the enclosing record's incremental cleanup path. Neither
-representation guesses the layout of a native `Option<T>`.
+Native `Option<T>` places no requirement on `T` beyond its own binding. The child is built under its
+own session in governed scratch storage; once that session records it built, one admitted typed
+write of `Option<T>` moves it into `Some(child)` and marks the session published, and the next unit
+releases the scratch block. A refused publication keeps the completed child and its custody for a
+retry or for cleanup; nothing is rebuilt. Absence and `null` write `None` directly. The publication
+is one indivisible write, so `Option<T>` wider than one 64-byte quantum fails to compile. For larger
+payloads, `in_place::StableOption<T, A>` stores a pointer to separately allocated stable payload
+storage, initializes the child there and publishes that pointer after completion; `as_ref()` exposes
+the optional borrowed payload. Both keep their child allocations and reservations in the enclosing
+record's incremental cleanup path, and neither guesses the layout of a native `Option<T>`.
+
+Completed values move. A binding's `Done` leaves its value and its retained custody valid at any
+address: construction-only projections into the old destination are retired, and observation and
+cleanup project inline parts from the current owner's place. The one move of a completed value is
+the engine's ownership transfer, which admits the typed write, moves the value, and records its
+session `Published`, so a source is never read or reclaimed twice.
 
 Synchronous child dispatch has a separate, pre-allocation depth limit of 64.
 `Reclaim::DISPATCH_DEPTH` describes the maximum construction or cleanup call chain; containers and

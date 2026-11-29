@@ -3,7 +3,7 @@ use crate::ExactFrom;
 use half::f16;
 
 macro_rules! scalar {
-    ($ty:ty, $zero:expr, $node:ident, $value:expr) => {
+    ($ty:ty, $node:ident, $value:expr) => {
         // SAFETY: initial: `Written::Empty`, nothing written. state: `Written`
         // records whether the scalar is written; it acquires nothing.
         // admission: the one cleanup unit is admitted before it marks the
@@ -74,19 +74,20 @@ macro_rules! scalar {
                 Ok(Building::Done(unsafe { assembly.assemble() }))
             }
         }
-        // SAFETY: resources: the scalar zero owns nothing and has no
-        // destructor. bounded: one constant, written in constant work.
-        unsafe impl Placeholder for $ty {
-            fn placeholder() -> Self {
-                $zero
-            }
-        }
     };
 }
 
 scalar!(
+    (),
+    node,
+    match node {
+        Kind::Null => (),
+        _ => return Err(wrong_type()),
+    }
+);
+
+scalar!(
     bool,
-    false,
     node,
     match node {
         Kind::Bool(value) => value,
@@ -95,8 +96,8 @@ scalar!(
 );
 
 macro_rules! floats {
-    ($($ty:ty => $zero:expr),*) => {$(
-        scalar!($ty, $zero, node, match node {
+    ($($ty:ty),*) => {$(
+        scalar!($ty, node, match node {
             Kind::Float(n) => Self::exact_from_f64(n),
             Kind::Unsigned(n) => Self::exact_from_u64(n),
             Kind::Negative(n) => Self::exact_from_i128(i128::from(n)),
@@ -104,4 +105,4 @@ macro_rules! floats {
         }.ok_or(crate::bounded::decode::DecodeError::Invalid(crate::Error::OutOfRange))?);
     )*};
 }
-floats!(f16 => f16::ZERO, f32 => 0.0, f64 => 0.0);
+floats!(f16, f32, f64);

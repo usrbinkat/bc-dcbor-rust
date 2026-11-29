@@ -264,6 +264,14 @@ impl Cddl for String {
     }
 }
 
+/// Inline capacity bounds UTF-8 bytes, as RFC 8610 section 3.8.1 specifies
+/// for `.size` on text strings; it does not bound Unicode scalar count.
+impl<const N: usize> Cddl for crate::InlineText<N> {
+    fn cddl(_: &mut Rules) -> String {
+        format!("tstr .size (0..{N})")
+    }
+}
+
 /// The ASCII texts: a text matched as a whole by the XSD class of U+0000 to
 /// U+007F (RFC 8610, section 3.8.3, the code points written with CDDL's
 /// `\u` escapes as its section 3.8.3.1 recommends). The validator checks it
